@@ -1,0 +1,143 @@
+include/flashinfer/trtllm/fused_moe/runner.h
+  s_24fd6abef80bed::t_b9bf03f1ae79ac 19,21,66-68,70,102-103,114-116,118-120,122,136,138-140,145-150
+include/flashinfer/trtllm/common/cudaUtils.h
+  s_4c167d5a4145aa::t_e21fcd340f66e0 35-36,288-295,304-308,314-321,326-328
+tests/moe/trtllm_gen_fused_moe_utils.py
+  s_930ea378b43f7a::t_7d7bc23e93a302 2797-2824,2826,2828,2832-2834,4071-4080
+  s_7cddb2782f55f4::t_8b6b1d6a4bf93b 2493-2500,2582-2596,2825,2827,2829-2831
+flashinfer/fused_moe/api.py
+  s_930ea378b43f7a::t_cbe593f6de40e3 121-124,140,152-153,3588
+tests/trace/test_fi_trace_template_consistency.py
+  h_65d95dfcbf63bf 1768,1776,1966-1983,2028-2034,2044-2045
+tests/cpu/moe/test_routing_method_logit_bias.py
+  s_5f83ca606999bd::t_aaea4e5f6ab1a0 17-138,141-146,149-153,155-159,178-210,218-222,243-246,250,262-264,266-323,327-436,492,554,578,601
+  s_930ea378b43f7a::t_8f1ba231b03647 139-140,147-148,154,160-177,211-217,223-242,247-249,251-261,265,437-440,446-480,484,487,490,556,577,583,600,606,612-618
+  h_65d95dfcbf63bf 324-326,441-445,496,505-548,557-562
+  s_5f83ca606999bd::t_bb2e4ede197c4c 14-16
+  s_930ea378b43f7a::t_1e0bc64b3e8f1a 481-483
+  s_930ea378b43f7a::t_2ac7f522b6a3c7 485-486
+  s_930ea378b43f7a::t_f9483b95f2fcc6 488-489
+  s_930ea378b43f7a::t_afd3d18bc4f428 584-586,597-599
+  s_930ea378b43f7a::t_42aa5be4304bd0 607-611
+  h_65d95dfcbf63bf 1-13,491,493-495,497-504,549-553,555,563-576,579-582,587-596,602-605
+csrc/fused_moe/trtllm_backend/trtllm_fused_moe_routing_runner.cu
+  s_24fd6abef80bed::t_90079df19f4b17 119-123,142-171
+  s_24fd6abef80bed::t_20455a721899c4 172-174
+  h_65d95dfcbf63bf 175-189
+include/flashinfer/trtllm/fused_moe/RoutingKernel.cuh
+  s_398d2d50cdfdbb::t_4a4fbc34e848e6 145-160
+  s_24fd6abef80bed::t_25a09d342521d0 24,115-116
+flashinfer/fused_moe/batch_invariant/spec.py
+  s_930ea378b43f7a::t_f36babc4711334 327
+csrc/fused_moe/trtllm_backend/trtllm_fused_moe_routing_custom.cuh
+  s_398d2d50cdfdbb::t_fd136a4f82330b 108,482,1404,1689-1693,1760-1763,1785-1786,1790,1971,2292-2304,2344,2401-2402,2441-2442,2588,2591-2593,2604-2612
+csrc/fused_moe/trtllm_backend/trtllm_fused_moe_routing_common.cu
+  s_398d2d50cdfdbb::t_023949feca6080 86,164,171-173
+  h_65d95dfcbf63bf 190-200
+csrc/fused_moe/trtllm_backend/trtllm_fused_moe_routing_deepseek.cu
+  s_398d2d50cdfdbb::t_7460cff9c47358 599
+include/flashinfer/trtllm/fused_moe/RoutingCustomPolicy.cuh
+  s_398d2d50cdfdbb::t_b892af7f6e5600 231-239,254-256,263-326,499-504,506-515,522-524,531,536,540-560,569,572-579,591-598,611-617,622-623,630,632-639,644-646,999-1012,1179-1181
+tests/moe/test_unified_moe_fuzz.py
+  s_930ea378b43f7a::t_e585d54bf7c3b9 1577,1628-1633,1675,1714,1716,1767,1784-1788,1866,1901-1928,2523-2531,2564,2566-2567,2598-2606
+  h_65d95dfcbf63bf 2688,2916,3208
+flashinfer/trace/templates/moe.py
+  s_5f83ca606999bd::t_560a22ccc7da86 725-729,738-770,1036,1049,1052,1069-1072,1088-1089,1495,2640,2654,2661,2683-2686,2705-2706,2868,3011,3013-3015,3975-3979,4026-4030,4485-4486,6097-6098,6110,6118-6123,6126,6130,6139,6143-6157,6179-6184
+  s_930ea378b43f7a::t_c712eeeb3f40ac 710-724,730-737,771-821,1037,1073-1075,1090,1098,1487-1494,1496-1509,1521-1522,1536,2175-2219,2641,2658-2660,2679-2682,2687-2689,2707,2716,2860-2867,2869-2882,2890-2891,2905,3122-3123,3130-3142,3281-3282,3289-3300,3407,3420,3559-3560,3591-3602,3614-3622,3922-3931,4422-4429,4459-4464,4520-4533
+  h_65d95dfcbf63bf 1039,1053-1054,2643,2662-2663
+  s_4c167d5a4145aa::t_62e12488407c24 1038,1040-1048,1050-1051,1055-1068,1091-1097,2642,2644-2653,2655-2657,2664-2678,2708-2715,3010
+benchmarks/routines/moe.py
+  h_65d95dfcbf63bf 865
+csrc/trtllm_fused_moe_routing_binding.cu
+  s_398d2d50cdfdbb::t_a2ecafb1d55006 18,69,137-146
+tests/moe/test_trtllm_gen_fused_moe.py
+  s_930ea378b43f7a::t_4a29a604aca5e0 2631,2633,2670-2671,2703-2858
+  s_930ea378b43f7a::t_e33c6b1dc14a73 2632
+  s_930ea378b43f7a::t_3f11dc70f210e9 2634-2636,2667-2669
+  s_930ea378b43f7a::t_3883e9d253f773 2672-2674,2700-2702
+  s_930ea378b43f7a::t_d20a790b1ea6b8 2859-2860
+  h_65d95dfcbf63bf 2543-2574,2637-2666,2675-2699
+flashinfer/jit/fused_moe.py
+  s_5f83ca606999bd::t_ab05bb3d00db2e 17,563-574,576-590,599,602-609,632
+csrc/fused_moe/trtllm_backend/trtllm_fused_moe_routing_llama4.cu
+  h_65d95dfcbf63bf 460-463
+csrc/trtllm_fused_moe_kernel_launcher.cu
+  h_65d95dfcbf63bf 1477-1480,1482-1483,1485,1489,1519-1523,1525-1526,1649-1656,2398,3473,3735,3800,3860,3911-3914,3967,4038-4042,4364-4368,4715-4717,6728-6732,6735-6736,6980-6984,6986-6987,6990-6994,6996-6997,7331-7334,7337-7338,7341-7342,7352,7368-7373,7376-7387,7390-7394,7396-7435,7455,7460-7463,7496-7499,7503-7504,7507-7508,7511-7512,7517
+flashinfer/aot.py
+  h_65d95dfcbf63bf 985-995
+flashinfer/fused_moe/batch_invariant/runner.py
+  h_65d95dfcbf63bf 118-124,127,145
+flashinfer/fused_moe/core.py
+  h_65d95dfcbf63bf 5449-5453,5455,5684-5686,5713-5715,5936-5938,6182-6184,6202-6204,6504-6505,6854-6856,7150-7152,7635-7637,7653-7655,8045-8047,8375-8377,8387-8389,8563-8565
+flashinfer/fused_moe/runners.py
+  h_65d95dfcbf63bf 6358,6733-6734,7051,7302-7303,8423,8740
+flashinfer/fused_moe/trtllm_gen_routing.py
+  h_65d95dfcbf63bf 34-36,240,254,259-261
+flashinfer/tllm_enums.py
+  h_65d95dfcbf63bf 31-32,34
+include/flashinfer/trtllm/fused_moe/RoutingKernel.h
+  h_65d95dfcbf63bf 378,404,411
+tests/moe/test_trtllm_gen_routing.py
+  h_65d95dfcbf63bf 36-38,46,55,74-79,115-145,354-980,1089,1144,1178-1186,1239,1258,1357-1471
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7d901149390b636e24cf9b27be1ad2a7f4d6a7e1",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  },
+  "sessions": {
+    "s_24fd6abef80bed": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23557-354a-7fc2-b4a3-bcd5eeb0afbb",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_398d2d50cdfdbb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23551-5ae5-7853-b754-45f632f8803f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_4c167d5a4145aa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23551-7a5e-7102-9305-caed1111ede9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_5f83ca606999bd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a235b6-228f-75b1-8897-0b2c4c04cc16",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_7cddb2782f55f4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23551-6a9e-7be2-80ff-a161c8377f1c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_930ea378b43f7a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23551-62b7-7821-9d06-f1d151647bb2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
