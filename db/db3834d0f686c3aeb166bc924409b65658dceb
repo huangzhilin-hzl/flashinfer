@@ -1,0 +1,18 @@
+benchmarks/routines/moe.py
+  h_65d95dfcbf63bf 504-508
+flashinfer/trace/templates/moe.py
+  h_65d95dfcbf63bf 1039,1053-1054,2643,2662-2663
+tests/cpu/moe/test_routing_method_logit_bias.py
+  h_65d95dfcbf63bf 324-326,441-445,496,505-548,557-562
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "dbdb3834d0f686c3aeb166bc924409b65658dceb",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
