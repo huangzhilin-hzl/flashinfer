@@ -116,6 +116,11 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
   } else if (routingMethodType == RoutingMethodType::MiniMax2) {
     FLASHINFER_CHECK(numFusedSharedExpert == 0,
                      "MiniMax2 routing method does not support fusing shared expert");
+    if (expertIds == nullptr && routingLogits != nullptr) {
+      FLASHINFER_CHECK(nGroup <= 1 && topkGroup <= 1,
+                       "MiniMax2 routing method does not support expert groups "
+                       "(only nGroup <= 1 and topkGroup <= 1 are supported)");
+    }
     // MiniMaxM2: sigmoid(logit) + bias → topK → renormalize un-biased sigmoid scores.
     // Similar to DeepSeek no-groups but with routeScale = 1.0 and epsilon = 1e-20
     // to match the Python reference: weight / (sum + 1e-20).
@@ -130,6 +135,54 @@ void Runner::run(void* routingLogits, void* routingBias, int32_t numTokens, int3
     routingData.mDtypeBias = dtypeBias;
     routingData.mRouteScale = routedScalingFactor;
     routingData.mSumEpsilon = 1e-20f;
+
+    routingData.mPtrScores = expertIds == nullptr ? routingLogits : nullptr;
+    routingData.mPtrTopKIds = expertIds;
+    routingData.mPtrTopKPacked = routingExpertIndexes;
+    routingData.mPtrExpertCounts = expertCountHistogram;
+    routingData.mPtrPermutedIdxSize = permutedIdxSize;
+    routingData.mPtrExpandedIdxToPermutedIdx = expandedIdxToPermutedIdx;
+    routingData.mPtrPermutedIdxToExpandedIdx = permutedIdxToExpandedIdx;
+    routingData.mPtrPermutedIdxToTokenIdx = permutedIdxToTokenIdx;
+    routingData.mPtrTopKWeights = expertWeights;
+
+    routingData.mPtrCtaIdxXyToBatchIdx = ctaIdxXyToBatchIdx;
+    routingData.mPtrCtaIdxXyToMnLimit = ctaIdxXyToMnLimit;
+    routingData.mPtrNumNonExitingCtas = numNonExitingCtas;
+
+    routingData.mNumTokens = numTokens;
+    routingData.mNumExperts = numExperts;
+    routingData.mTopK = topK;
+    routingData.mPaddingLog2 = computeLog2(mTileTokensDim);
+    routingData.mTileTokensDim = mTileTokensDim;
+    routingData.mLocalExpertsStartIdx = localExpertOffset;
+    routingData.mLocalExpertsStrideLog2 = 0;
+    routingData.mNumLocalExperts = localNumExperts;
+    routingData.mPtrRoutingReplayOut = routing_replay_out;
+
+    moe::dev::routing::routingCustom::run(routingData, stream);
+  } else if (routingMethodType == RoutingMethodType::LogitBiasSigmoid) {
+    FLASHINFER_CHECK(numFusedSharedExpert == 0,
+                     "LogitBiasSigmoid routing method does not support fusing shared expert");
+    if (expertIds == nullptr && routingLogits != nullptr) {
+      FLASHINFER_CHECK(nGroup <= 1 && topkGroup <= 1,
+                       "LogitBiasSigmoid routing method does not support expert groups "
+                       "(only nGroup <= 1 and topkGroup <= 1 are supported)");
+    }
+    // LogitBiasSigmoid: logit + bias -> topK -> sigmoid(unbiased logit) ->
+    // optional sum-normalize (with epsilon = 1e-20) -> scale by routedScalingFactor.
+    moe::dev::routing::routingCustom::Data routingData;
+
+    routingData.mDtypeOutput = btg::Dtype::Bfloat16;
+    routingData.mDtypeInput = dtypeLogits;
+    routingData.mUsePdl = enable_pdl;
+    routingData.mPreprocessType = moe::dev::routing::RoutingPreprocessType::LogitBias;
+    routingData.mPostprocessType = moe::dev::routing::RoutingPostprocessType::ScaledSumNormalize;
+    routingData.mPtrRoutingBias = routingBias;
+    routingData.mDtypeBias = dtypeBias;
+    routingData.mRouteScale = routedScalingFactor;
+    routingData.mSumEpsilon = 1e-20f;
+    routingData.mNormTopkProb = normTopkProb;
 
     routingData.mPtrScores = expertIds == nullptr ? routingLogits : nullptr;
     routingData.mPtrTopKIds = expertIds;

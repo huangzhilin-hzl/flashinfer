@@ -16,7 +16,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <limits>
 #include <string>
 
 #include "DevKernel.h"
@@ -61,8 +63,11 @@ enum class RoutingMethodType : int64_t {
   Sigmoid = 8,
   // TopKSigmoid: TopK -> Sigmoid (no renormalization)
   TopKSigmoid = 9,
+  // LogitBiasSigmoid: Logit + Bias -> TopK -> Sigmoid(unbiased logit) -> optional
+  // ScaledSumNormalize
+  LogitBiasSigmoid = 10,
   // Unspecified
-  Unspecified = 10,
+  Unspecified = 11,
 };
 
 inline int32_t maybeGetMinTokenCount(int32_t numPaddedTokens, int32_t hiddenSize,
@@ -94,6 +99,8 @@ inline std::string serializeMoeRoutingMethodType(RoutingMethodType routingMethod
       return "Sigmoid";
     case RoutingMethodType::TopKSigmoid:
       return "TopKSigmoid";
+    case RoutingMethodType::LogitBiasSigmoid:
+      return "LogitBiasSigmoid";
     default:
       return "InvalidRountingMethod";  // TODO throw error
   };
@@ -104,12 +111,15 @@ inline int32_t getMaxNumCtasInBatchDim(int32_t numTokens, int32_t topK, int32_t 
   // For MoE, mNumTokens != 0 and the number of CTAs is known only at runtime.
   // We launch maximally possible number of CTAs and use ptrNumNonExitingCtas to determine
   // the actual number of CTAs to run.
+  FLASHINFER_CHECK(numTokens >= 0 && topK >= 0 && numExperts >= 0 && tileTokensDim > 0,
+                   "Invalid routing geometry: numTokens=", numTokens, ", topK=", topK,
+                   ", numExperts=", numExperts, ", tileTokensDim=", tileTokensDim);
 
-  // Initialize number of tokens with the number of expanded tokens after routing.
-  int32_t numRemainingTokens = numTokens * topK;
-  int32_t maxNumCtasInBatchDim = 0;
+  // Initialize number of tokens with the number of expanded tokens after routing (64-bit safe).
+  int64_t numRemainingTokens = int64_t{numTokens} * int64_t{topK};
+  int64_t maxNumCtasInBatchDim = 0;
   // First, distribute one token each expert until token depletion to maximize CTA tile count.
-  int32_t numExpertsFilled = std::min(numExperts, numRemainingTokens);
+  int64_t const numExpertsFilled = std::min<int64_t>(numExperts, numRemainingTokens);
   maxNumCtasInBatchDim += numExpertsFilled;
   numRemainingTokens -= numExpertsFilled;
   // Next, greedily pour all remaining tokens to one expert to maximize CTA tile count.
@@ -123,15 +133,21 @@ inline int32_t getMaxNumCtasInBatchDim(int32_t numTokens, int32_t topK, int32_t 
   if (numRemainingTokens > 0) {
     // For every tileTokenDim tokens, we add an extra CTA tile in the token dimension.
     // The number of CTA tiles is given by divDown(numRemainingTokens, tokenTileDim).
-    maxNumCtasInBatchDim += (numRemainingTokens / tileTokensDim);
+    maxNumCtasInBatchDim += (numRemainingTokens / int64_t{tileTokensDim});
   }
-  return maxNumCtasInBatchDim;
+  FLASHINFER_CHECK(maxNumCtasInBatchDim <= std::numeric_limits<int32_t>::max(),
+                   "getMaxNumCtasInBatchDim overflow: ", maxNumCtasInBatchDim, " > INT32_MAX");
+  return static_cast<int32_t>(maxNumCtasInBatchDim);
 }
 
 inline int32_t getMaxPermutedPaddedCount(int32_t numTokens, int32_t expertsPerToken,
                                          int32_t numExperts, int32_t padding) {
-  int32_t maxCtas = getMaxNumCtasInBatchDim(numTokens, expertsPerToken, numExperts, padding);
-  return maxCtas * padding;
+  int64_t const maxCtas =
+      int64_t{getMaxNumCtasInBatchDim(numTokens, expertsPerToken, numExperts, padding)};
+  int64_t const padded = maxCtas * int64_t{padding};
+  FLASHINFER_CHECK(padded <= std::numeric_limits<int32_t>::max(),
+                   "getMaxPermutedPaddedCount overflow: ", padded, " > INT32_MAX");
+  return static_cast<int32_t>(padded);
 }
 
 class Runner {

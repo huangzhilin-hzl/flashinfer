@@ -1574,6 +1574,7 @@ _ROUTING_METHODS = [
     RoutingMethodType.TopKSigmoid,  # top_k(raw) -> sigmoid
     RoutingMethodType.DeepSeekV3,  # sigmoid+bias -> group-topk -> top_k (#2575 lives here)
     RoutingMethodType.MiniMax2,  # sigmoid+bias -> top_k -> scaled sum-norm
+    RoutingMethodType.LogitBiasSigmoid,  # logit+bias -> top_k -> sigmoid -> scaled sum-norm
     RoutingMethodType.Llama4,  # top1 -> sigmoid (top_k forced to 1)
 ]
 # Compiled in-kernel routing tiers are method-specific. Pre-routed modes bypass
@@ -1624,8 +1625,12 @@ _UNPACKED_VARIANT_IDS = tuple(
 )
 
 # Methods whose routing uses an additive bias (selection only -- weights stay unbiased). DeepSeekV3
-# REQUIRES a bias; MiniMax2's is optional but we always supply one to exercise the bias path.
-_BIAS_METHODS = {RoutingMethodType.DeepSeekV3, RoutingMethodType.MiniMax2}
+# REQUIRES a bias; MiniMax2/LogitBiasSigmoid's is optional but we always supply one to exercise the bias path.
+_BIAS_METHODS = {
+    RoutingMethodType.DeepSeekV3,
+    RoutingMethodType.MiniMax2,
+    RoutingMethodType.LogitBiasSigmoid,
+}
 
 # Per-test weight footprint cap so one fuzz config never hogs the GPU (parallel-CI-friendly) and the
 # CPU exact-grid snap stays sub-few-seconds. ~500M bf16 weight elems ≈ 1 GB. The cap naturally pairs
@@ -1667,6 +1672,7 @@ class Cfg:
     do_finalize: bool = True
     activation: str = "swiglu"
     expected_backend: str = ""  # curated execution assertion; empty for random cases
+    norm_topk_prob: bool = True
 
     @property
     def n_weight_rows(self):  # physical expert-major rows: routed + shared
@@ -1705,8 +1711,9 @@ class Cfg:
             else ""
         )
         finalize = "" if self.do_finalize else "unfinalized_"
+        unnorm = "" if self.norm_topk_prob else "unnorm_"
         return (
-            f"{self.variant}_{self.activation}_{sh}{mode}{finalize}"
+            f"{self.variant}_{self.activation}_{sh}{mode}{finalize}{unnorm}"
             f"{self.routing_method.name}_{ld}{uwd}{self.route}_"
             f"e{self.num_experts}_{ep}{grp}k{self.top_k}_"
             f"t{self.num_tokens}_h{self.hidden}_i{self.intermediate}_s{self.seed}"
@@ -1757,6 +1764,7 @@ def _gen(seed):
     # Method-specific top_k + group params.
     n_group = topk_group = 0
     routed_scaling = 0.0
+    norm_topk_prob = True
     if method == RoutingMethodType.Llama4:
         top_k = 1  # the reference (and the kernel) only define Llama4 for top1
     elif method == RoutingMethodType.DeepSeekV3:
@@ -1773,6 +1781,11 @@ def _gen(seed):
         top_k = rng.choice(
             [t for t in _TOPK if t <= local]
         )  # route within the local shard
+        if method == RoutingMethodType.LogitBiasSigmoid:
+            routed_scaling = rng.choice([1.0, 2.5])
+            norm_topk_prob = rng.choice([True, False])
+        elif method == RoutingMethodType.SigmoidRenorm:
+            norm_topk_prob = rng.choice([True, False])
 
     fromlogits_variants = _FROMLOGITS_VARIANT_IDS
     prerouted_variants = _PREROUTED_VARIANT_IDS
@@ -1850,6 +1863,7 @@ def _gen(seed):
         routed_scaling=routed_scaling,
         activation=activation,
         num_fused_shared_experts=num_fused_shared_experts,
+        norm_topk_prob=norm_topk_prob,
     )
 
 
@@ -1884,6 +1898,34 @@ _CURATED = [
         topk_group=4,
         routed_scaling=2.5,
     ),  # #2575 DeepSeekV3 group routing at large expert count (top_k 8 < 4*256/8=128)
+    Cfg(
+        32,
+        1024,
+        512,
+        128,
+        8,
+        "nvfp4",
+        "uniform",
+        900_9895,
+        routing_method=RoutingMethodType.LogitBiasSigmoid,
+        routing_input_mode="fromlogits",
+        routed_scaling=2.5,
+        norm_topk_prob=True,
+    ),  # #9895 LogitBiasSigmoid normalized FromLogits
+    Cfg(
+        32,
+        1024,
+        512,
+        128,
+        8,
+        "nvfp4",
+        "uniform",
+        900_9896,
+        routing_method=RoutingMethodType.LogitBiasSigmoid,
+        routing_input_mode="fromlogits",
+        routed_scaling=2.5,
+        norm_topk_prob=False,
+    ),  # #9895 LogitBiasSigmoid unnormalized FromLogits
     Cfg(
         512,
         1024,
@@ -2478,7 +2520,15 @@ else:
 
 
 def _route(
-    logits, method, top_k, *, bias=None, n_group=0, topk_group=0, routed_scaling=None
+    logits,
+    method,
+    top_k,
+    *,
+    bias=None,
+    n_group=0,
+    topk_group=0,
+    routed_scaling=None,
+    norm_topk_prob=True,
 ):
     """Host routing reference: logits[T,E] -> (selected[T,k] int64, weights[T,k] float32).
 
@@ -2511,9 +2561,10 @@ def _route(
         w = torch.sigmoid(raw)
     elif (
         method == M.SigmoidRenorm
-    ):  # sigmoid -> top_k -> renorm (divide by sum of selected)
+    ):  # sigmoid -> top_k -> optional renorm (divide by sum of selected)
         w, sel = torch.topk(torch.sigmoid(lf), top_k, dim=-1)
-        w = w / (w.sum(dim=-1, keepdim=True) + 1e-20)
+        if norm_topk_prob:
+            w = w / (w.sum(dim=-1, keepdim=True) + 1e-20)
     elif method == M.Llama4:  # top1 -> sigmoid weight (top_k forced to 1 by config gen)
         w, sel = torch.topk(torch.sigmoid(lf), top_k, dim=-1)
     elif method in (M.DeepSeekV3, M.MiniMax2):
@@ -2542,6 +2593,15 @@ def _route(
         _, sel = torch.topk(sel_scores, top_k, dim=-1)
         w = torch.gather(scores, -1, sel)  # UNBIASED sigmoid weights
         w = w / (w.sum(dim=-1, keepdim=True) + 1e-20)
+        if routed_scaling is not None:
+            w = w * routed_scaling
+    elif method == M.LogitBiasSigmoid:
+        # Logit + bias drives SELECTION; final weights use UNBIASED sigmoid(raw logit).
+        sel_scores = lf + bias.float() if bias is not None else lf
+        _, sel = torch.topk(sel_scores, top_k, dim=-1)
+        w = torch.sigmoid(torch.gather(lf, -1, sel))
+        if norm_topk_prob:
+            w = w / (w.sum(dim=-1, keepdim=True) + 1e-20)
         if routed_scaling is not None:
             w = w * routed_scaling
     else:
@@ -2625,6 +2685,7 @@ def _master(cfg, handler):
         n_group=cfg.n_group,
         topk_group=cfg.topk_group,
         routed_scaling=cfg.routed_scaling or None,
+        norm_topk_prob=cfg.norm_topk_prob,
     )
     selected_experts = (local_sel + cfg.expert_offset).to(
         torch.int32
@@ -2852,7 +2913,7 @@ def _describe(cfg: Cfg) -> str:
         f"experts={cfg.num_experts} top_k={cfg.top_k}\n"
         f"  EP: n_local={cfg.n_local} expert_offset={cfg.expert_offset} (is_ep={cfg.is_ep})  "
         f"group: n_group={cfg.n_group} topk_group={cfg.topk_group} "
-        f"routed_scaling={cfg.routed_scaling}  seed={cfg.seed}"
+        f"routed_scaling={cfg.routed_scaling} norm_topk_prob={cfg.norm_topk_prob}  seed={cfg.seed}"
     )
 
 
@@ -3144,6 +3205,7 @@ def test_unified_moe_fuzz(cfg):
             n_group=cfg.n_group or None,
             topk_group=cfg.topk_group or None,
             routed_scaling_factor=cfg.routed_scaling or None,
+            norm_topk_prob=cfg.norm_topk_prob,
         ),
         quant=_quant_config_for_handler(handler),
         experts=ExpertConfig(

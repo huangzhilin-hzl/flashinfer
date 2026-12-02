@@ -5446,8 +5446,13 @@ def _validate_fused_shared_experts(
     num_experts: int,
     routing_method_type: int,
 ) -> int:
+    if num_fused_shared_experts is not None and num_fused_shared_experts < 0:
+        raise ValueError(
+            "num_fused_shared_experts must be non-negative, got "
+            f"{num_fused_shared_experts}."
+        )
     n_fused_shared = num_fused_shared_experts or 0
-    if n_fused_shared <= 0:
+    if n_fused_shared == 0:
         return 0
     if local_expert_offset != 0 or local_num_experts != num_experts:
         raise ValueError(
@@ -5676,7 +5681,9 @@ def trtllm_bf16_moe(
           (``routeScale = 1.0``, ``epsilon = 1e-20``).
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
-        - ``10`` ``Unspecified`` — reserved.
+        - ``10`` ``LogitBiasSigmoid`` — Logit + Bias → TopK → Sigmoid(unbiased
+          logit) → optional ScaledSumNormalize (``epsilon = 1e-20``).
+        - ``11`` ``Unspecified`` — reserved.
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -5703,7 +5710,9 @@ def trtllm_bf16_moe(
         ``6`` Relu2 (non-gated); ``7`` SwigluStep.
         ``12`` selects ClampedRelu2 and requires ``gemm1_clamp_limit``.
     norm_topk_prob : bool
-        Whether to normalize the top-k probabilities (default ``True``).
+        Whether to normalize the selected top-K probabilities by their sum
+        (consulted for ``SigmoidRenorm`` and ``LogitBiasSigmoid``; default
+        ``True``).
     routing_replay_out : Optional[torch.Tensor]
         Optional ``int16`` tensor of shape ``(num_tokens_or_larger, top_k)``
         used to capture the selected expert IDs during routing.  Column
@@ -5924,7 +5933,9 @@ def trtllm_bf16_routed_moe(
           (``routeScale = 1.0``, ``epsilon = 1e-20``).
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
-        - ``10`` ``Unspecified`` — reserved.
+        - ``10`` ``LogitBiasSigmoid`` — Logit + Bias → TopK → Sigmoid(unbiased
+          logit) → optional ScaledSumNormalize (``epsilon = 1e-20``).
+        - ``11`` ``Unspecified`` — reserved.
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``True``).
     weight_layout : int
@@ -6168,7 +6179,9 @@ def trtllm_fp8_per_tensor_scale_moe(
           (``routeScale = 1.0``, ``epsilon = 1e-20``).
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
-        - ``10`` ``Unspecified`` — reserved.
+        - ``10`` ``LogitBiasSigmoid`` — Logit + Bias → TopK → Sigmoid(unbiased
+          logit) → optional ScaledSumNormalize (``epsilon = 1e-20``).
+        - ``11`` ``Unspecified`` — reserved.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -6186,7 +6199,9 @@ def trtllm_fp8_per_tensor_scale_moe(
         ``L / output1_scales_gate_scalar`` per expert. The limits can differ
         between experts, for example ``7`` or ``16``.
     norm_topk_prob : bool
-        Whether to normalize the top-k probabilities (default ``True``).
+        Whether to normalize the selected top-K probabilities by their sum
+        (consulted for ``SigmoidRenorm`` and ``LogitBiasSigmoid``; default
+        ``True``).
     routing_replay_out : Optional[torch.Tensor]
         Optional ``int16`` tensor of shape ``(num_tokens_or_larger, top_k)``
         used to capture the selected expert IDs during routing.  Column
@@ -6486,7 +6501,8 @@ def trtllm_fp8_per_channel_scale_moe(
         enable_pdl: Whether to enable Programmatic Dependent Launch (PDL). Auto-enabled for >= sm90.
         tune_max_num_tokens: Maximum number of tokens for tuning. (default: 8192)
         activation_type: Type of activation function (default: 3 - Swiglu)
-        norm_topk_prob: Whether to normalize the top-k probabilities (default: True)
+        norm_topk_prob: Whether to normalize the selected top-K probabilities by their sum
+            (consulted for SigmoidRenorm and LogitBiasSigmoid; default: True)
         workspace_buffer: Caller-owned 1-D uint8 CUDA buffer of at least
             trtllm_fused_moe_workspace_size() bytes; the launch carves its internal scratch
             from it instead of allocating per call. Requires do_finalize=True. (default: None)
@@ -6835,7 +6851,9 @@ def trtllm_fp8_block_scale_moe(
         ``6`` Relu2; ``7`` SwigluStep (MxFp8 only); ``9`` Identity; ``12`` ClampedRelu2
         (MXFP8 only; requires ``gemm1_clamp_limit``).
     norm_topk_prob : bool
-        Whether to normalize the top-k probabilities (default ``True``).
+        Whether to normalize the selected top-K probabilities by their sum
+        (consulted for ``SigmoidRenorm`` and ``LogitBiasSigmoid``; default
+        ``True``).
     routing_replay_out : Optional[torch.Tensor]
         Optional ``int16`` tensor of shape ``(num_tokens_or_larger, top_k)``
         used to capture the selected expert IDs during routing.  Column order
@@ -7129,7 +7147,9 @@ def trtllm_fp8_block_scale_routed_moe(
           (``routeScale = 1.0``, ``epsilon = 1e-20``).
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
-        - ``10`` ``Unspecified`` — reserved.
+        - ``10`` ``LogitBiasSigmoid`` — Logit + Bias → TopK → Sigmoid(unbiased
+          logit) → optional ScaledSumNormalize (``epsilon = 1e-20``).
+        - ``11`` ``Unspecified`` — reserved.
     use_shuffled_weight : bool
         Whether to use the shuffled weight layout (default ``False``).
     weight_layout : int
@@ -7612,7 +7632,9 @@ def trtllm_fp4_block_scale_moe(
           (``routeScale = 1.0``, ``epsilon = 1e-20``).
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
-        - ``10`` ``Unspecified`` — reserved.
+        - ``10`` ``LogitBiasSigmoid`` — Logit + Bias → TopK → Sigmoid(unbiased
+          logit) → optional ScaledSumNormalize (``epsilon = 1e-20``).
+        - ``11`` ``Unspecified`` — reserved.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -7628,7 +7650,9 @@ def trtllm_fp4_block_scale_moe(
     tune_max_num_tokens : int
         Maximum number of tokens for autotuning (default ``8192``).
     norm_topk_prob : bool
-        Whether to normalize the top-k probabilities (default ``True``).
+        Whether to normalize the selected top-K probabilities by their sum
+        (consulted for ``SigmoidRenorm`` and ``LogitBiasSigmoid``; default
+        ``True``).
     routing_replay_out : Optional[torch.Tensor]
         Optional ``int16`` tensor of shape ``(num_tokens_or_larger, top_k)``
         used to capture the selected expert IDs during routing.  Column
@@ -8018,7 +8042,9 @@ def trtllm_fp4_block_scale_routed_moe(
           (``routeScale = 1.0``, ``epsilon = 1e-20``).
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
-        - ``10`` ``Unspecified`` — reserved.
+        - ``10`` ``LogitBiasSigmoid`` — Logit + Bias → TopK → Sigmoid(unbiased
+          logit) → optional ScaledSumNormalize (``epsilon = 1e-20``).
+        - ``11`` ``Unspecified`` — reserved.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -8346,7 +8372,9 @@ def trtllm_mxint4_block_scale_moe(
           (``routeScale = 1.0``, ``epsilon = 1e-20``).
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
-        - ``10`` ``Unspecified`` — reserved.
+        - ``10`` ``LogitBiasSigmoid`` — Logit + Bias → TopK → Sigmoid(unbiased
+          logit) → optional ScaledSumNormalize (``epsilon = 1e-20``).
+        - ``11`` ``Unspecified`` — reserved.
     do_finalize : bool
         Whether to finalize the output (default ``True``).
     enable_pdl : Optional[bool]
@@ -8356,7 +8384,9 @@ def trtllm_mxint4_block_scale_moe(
     tune_max_num_tokens : int
         Maximum number of tokens for autotuning (default ``8192``).
     norm_topk_prob : bool
-        Whether to normalize the top-k probabilities (default ``True``).
+        Whether to normalize the selected top-K probabilities by their sum
+        (consulted for ``SigmoidRenorm`` and ``LogitBiasSigmoid``; default
+        ``True``).
     routing_replay_out : Optional[torch.Tensor]
         Optional ``int16`` tensor of shape ``(num_tokens_or_larger, top_k)``
         used to capture the selected expert IDs during routing.  Column
@@ -8530,7 +8560,9 @@ def trtllm_mxint4_block_scale_routed_moe(
           (``routeScale = 1.0``, ``epsilon = 1e-20``).
         - ``8`` ``Sigmoid`` — Sigmoid → TopK (no renormalization).
         - ``9`` ``TopKSigmoid`` — TopK → Sigmoid (no renormalization).
-        - ``10`` ``Unspecified`` — reserved.
+        - ``10`` ``LogitBiasSigmoid`` — Logit + Bias → TopK → Sigmoid(unbiased
+          logit) → optional ScaledSumNormalize (``epsilon = 1e-20``).
+        - ``11`` ``Unspecified`` — reserved.
     do_finalize : bool
         Whether to run the finalize stage (default ``True``).
     enable_pdl : Optional[bool]

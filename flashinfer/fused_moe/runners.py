@@ -6355,6 +6355,7 @@ class TrtllmFp4RoutedRunner(_TrtllmRunnerBase):
             routing_method_type=int(routing.method),
             do_finalize=self.config.finalize.do_finalize,
             enable_pdl=self._enable_pdl,
+            norm_topk_prob=routing.norm_topk_prob,
         )
 
         self._ensure_inner(hidden_size)
@@ -6729,9 +6730,8 @@ class TrtllmFp8BlockRunner(_TrtllmRunnerBase):
             weight_layout=int(WeightLayout.MajorK),
             do_finalize=self.config.finalize.do_finalize,
             enable_pdl=self._enable_pdl,
-            # Matches the legacy block-FP8 FromLogits wrapper. Pre-routed
-            # execution ignores this flag because weights are already final.
-            norm_topk_prob=True,
+            # Pre-routed execution ignores this flag because weights are already final.
+            norm_topk_prob=routing.norm_topk_prob,
             routing_replay_out=None,
         )
 
@@ -7048,7 +7048,7 @@ class TrtllmFp8PerTensorRunner(_TrtllmRunnerBase):
             routing_method_type=int(routing.method),
             do_finalize=self.config.finalize.do_finalize,
             enable_pdl=self._enable_pdl,
-            norm_topk_prob=True,
+            norm_topk_prob=routing.norm_topk_prob,
             routing_replay_out=None,
         )
 
@@ -7299,9 +7299,8 @@ class TrtllmBf16RoutedRunner(_TrtllmRunnerBase):
             weight_layout=int(WeightLayout.BlockMajorK),
             do_finalize=self.config.finalize.do_finalize,
             enable_pdl=self._enable_pdl,
-            # Matches the canonical BF16 FromLogits wrapper. Precomputed
-            # routing ignores this flag because weights are already final.
-            norm_topk_prob=True,
+            # Precomputed routing ignores this flag because weights are already final.
+            norm_topk_prob=routing.norm_topk_prob,
         )
 
         self._ensure_inner(hidden_size)
@@ -8421,7 +8420,7 @@ class PrimsTsRunner(_TrtllmRunnerBase):
             zero_rows_without_local_expert=act.zero_rows_without_local_expert,
             enable_pdl=self._enable_pdl,
             activation_type=self._activation_type,
-            norm_topk_prob=True,
+            norm_topk_prob=routing.norm_topk_prob,
             routing_replay_out=None,
         )
         if is_fp4:
@@ -8738,7 +8737,7 @@ class TrtllmMxInt4RoutedRunner(_TrtllmRunnerBase):
             routing_method_type=int(routing.method),
             do_finalize=self.config.finalize.do_finalize,
             enable_pdl=self._enable_pdl,
-            norm_topk_prob=True,
+            norm_topk_prob=routing.norm_topk_prob,
         )
 
         self._ensure_inner(hidden_size)

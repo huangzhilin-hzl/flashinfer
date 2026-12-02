@@ -105,7 +105,7 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts <= 1024 ? KernelPa
 
   int32_t const warpIdx = __shfl_sync(0xffffffff, threadIdx.x / WarpSize, 0);
   int32_t const laneIdx = cutlass::arch::LaneId();
-  auto scoreOffset = warpIdx * params.mNumExperts;
+  int64_t const scoreOffset = int64_t{warpIdx} * int64_t{params.mNumExperts};
   bool validToken = warpIdx < params.mNumTokens;
 
   static constexpr int VecSize = KernelParams::MaxNumExperts / WarpSize;
@@ -479,7 +479,7 @@ __global__ void routingIndicesDynBlockKernel(KernelParams params) {
       BaseType warpTopKScore[KernelParams::MaxNumTopExperts];
       int32_t warpTopKExpertIdx[KernelParams::MaxNumTopExperts];
 
-      auto scoreOff = tokenIdx * params.mNumExperts;
+      int64_t const scoreOff = int64_t{tokenIdx} * int64_t{params.mNumExperts};
       KernelParams::ExpertSelectPolicy::template apply<BaseType, InputT, VecSize,
                                                        KernelParams::MaxNumTopExperts>(
           warp, warpTopKScore, warpTopKExpertIdx, laneIdx, params.mNumExperts, params.mTopK,
@@ -1401,7 +1401,7 @@ __device__ __forceinline__ void routingIndicesClusterKernelBody(
   int32_t const warpIdx = __shfl_sync(0xffffffff, threadIdx.x / WarpSize, 0);
   int32_t const laneIdx = cutlass::arch::LaneId();
   auto warpTokenIdx = clusterBlockRank * ClusterNumWarps + warpIdx;
-  auto scoreOffset = warpTokenIdx * params.mNumExperts;
+  int64_t const scoreOffset = int64_t{warpTokenIdx} * int64_t{params.mNumExperts};
   bool validToken = warpTokenIdx < params.mNumTokens;
   auto block = cg::this_thread_block();
   auto warp = cg::tiled_partition<WarpSize>(block);
@@ -1686,11 +1686,11 @@ struct HistogramScoresLaunchConfig : DefaultRoutingLaunchConfig<MaxNumExperts, M
     if constexpr (UseHistogramScoresBlockDim) {
       static constexpr int NumWarpsBlock = BlockDim / WarpSize;
       static constexpr int MaxBlockScale = (DefaultBlockDim + BlockDim - 1) / BlockDim;
-      int const tokenBlocks =
-          (static_cast<int>(data.mNumTokens) + NumWarpsBlock - 1) / NumWarpsBlock;
-      int const scaledMaxBlocks = numBlocks * MaxBlockScale;
-      int const selectedBlocks = tokenBlocks < scaledMaxBlocks ? tokenBlocks : scaledMaxBlocks;
-      return selectedBlocks > 0 ? selectedBlocks : 1;
+      int64_t const tokenBlocks =
+          (int64_t{data.mNumTokens} + int64_t{NumWarpsBlock} - 1) / int64_t{NumWarpsBlock};
+      int64_t const scaledMaxBlocks = int64_t{numBlocks} * int64_t{MaxBlockScale};
+      int64_t const selectedBlocks = tokenBlocks < scaledMaxBlocks ? tokenBlocks : scaledMaxBlocks;
+      return selectedBlocks > 0 ? static_cast<int>(selectedBlocks) : 1;
     } else {
       return DefaultRoutingLaunchConfig<MaxNumExperts, MaxNumTopExperts>::gridDim(data, numBlocks,
                                                                                   DefaultBlockDim);
@@ -1757,9 +1757,10 @@ __global__ void __launch_bounds__(
   initArr(globalThreadIdx, expertCountsNum, globalThreadStride, params.mPtrExpertCounts, 0);
 
   // in this case, each warp represents a token, and we use a grid-stride loop
-  // over all warps/tokens
-  for (int tokenIdx = globalWarpIdx; tokenIdx < params.mNumTokens; tokenIdx += globalWarpStride) {
-    auto scoreOffset = tokenIdx * params.mNumExperts;
+  // over all warps/tokens (64-bit induction prevents signed overflow on the final stride).
+  for (int64_t tokenIdx = globalWarpIdx; tokenIdx < params.mNumTokens;
+       tokenIdx += globalWarpStride) {
+    int64_t const scoreOffset = tokenIdx * int64_t{params.mNumExperts};
 
     BaseType laneTopKScore;
     int32_t laneTopKExpertIdx;
@@ -1781,12 +1782,12 @@ __global__ void __launch_bounds__(
     if (laneIdx < params.mTopK) {
       PackedScoreIdx<OutputT> packedScore{static_cast<OutputT>(laneTopKScore),
                                           static_cast<int16_t>(laneTopKExpertIdx)};
-      params.mPtrTopKPacked[tokenIdx * params.mTopK + laneIdx] = packedScore;
+      int64_t const outputIdx = int64_t{tokenIdx} * int64_t{params.mTopK} + laneIdx;
+      params.mPtrTopKPacked[outputIdx] = packedScore;
       // Routing replay: record selected expert IDs. Layout: [num_tokens, topK]
       // -- same indexing as mPtrTopKPacked.
       if (params.mPtrRoutingReplayOut != nullptr) {
-        params.mPtrRoutingReplayOut[tokenIdx * params.mTopK + laneIdx] =
-            static_cast<int16_t>(laneTopKExpertIdx);
+        params.mPtrRoutingReplayOut[outputIdx] = static_cast<int16_t>(laneTopKExpertIdx);
       }
     }
   }
@@ -1967,7 +1968,7 @@ __global__ void __launch_bounds__(kBlockScoresKernelBlockDim)
 
     // Phase 1: block-parallel preprocess.  Dispatches on PreProc so the kernel
     // works for all registered preprocess policies (single-pass NoOp / Sigmoid /
-    // SigmoidBias, two-pass Softmax).
+    // SigmoidBias / LogitBias, two-pass Softmax).
     int64_t const scoreBase = int64_t{tokenIdx} * int64_t{params.mNumExperts};
     if constexpr (std::is_same_v<PreProc, SoftmaxPreprocess>) {
       // Softmax needs block-level reductions; pass the block size as a template
@@ -2262,7 +2263,7 @@ inline bool smallBatchKernelEnabled() {
 // keep the existing kernels), 256 experts, top-8, 1-48 tokens, BF16 weights, and either
 // precomputed top-k or logits with DeepSeek-V3-style SigmoidBias + ScaledSumNormalize routing.
 inline bool canUseSmallBatchKernel(Data const& data) {
-  static int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
+  int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
   bool const fromScores = data.mPtrTopKIds == nullptr && data.mPtrScores != nullptr;
   bool const shapeOk = smMajor == 10 && data.mNumExperts == SmallBatchKernelNumExperts &&
                        data.mTopK == SmallBatchKernelTopK && data.mNumTokens >= 1 &&
@@ -2288,6 +2289,19 @@ void run(Data const& data, void* stream) {
   TVM_FFI_ICHECK_LE(data.mTopK, data.mNumExperts)
       << "Routing kernel expects topK (" << data.mTopK << ") to be <= numExperts ("
       << data.mNumExperts << ").";
+  TVM_FFI_ICHECK_GT(data.mTileTokensDim, 0) << "Routing kernel expects tileTokensDim > 0.";
+  int64_t const expandedIdxSize64 = int64_t{data.mNumTokens} * int64_t{data.mTopK};
+  TVM_FFI_ICHECK_LE(expandedIdxSize64, static_cast<int64_t>(std::numeric_limits<int32_t>::max()))
+      << "Routing kernel expanded token count (numTokens * topK) exceeds INT32_MAX.";
+  int64_t const numExpertsForBound =
+      data.mNumLocalExperts > 0 ? int64_t{data.mNumLocalExperts} : int64_t{data.mNumExperts};
+  int64_t const numExpertsFilled = std::min(numExpertsForBound, expandedIdxSize64);
+  int64_t const remainingTokens = expandedIdxSize64 - numExpertsFilled;
+  int64_t const maxNumCtas64 =
+      numExpertsFilled + (remainingTokens > 0 ? remainingTokens / int64_t{data.mTileTokensDim} : 0);
+  int64_t const maxPaddedBound64 = maxNumCtas64 * int64_t{data.mTileTokensDim};
+  TVM_FFI_ICHECK_LE(maxPaddedBound64, static_cast<int64_t>(std::numeric_limits<int32_t>::max()))
+      << "Routing kernel padded output capacity exceeds INT32_MAX.";
 
   // When topK is already computed (mPtrTopKIds or mPtrTopKPacked without scores),
   // delegate to the shared post-topK pipeline which handles all path selection
@@ -2327,7 +2341,7 @@ void run(Data const& data, void* stream) {
     return;
   }
 
-  static int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
+  int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
   // Gate on the dispatched tier size, not the raw expert count.
   // Example: a model with 512 experts and topK=22 skips Tier<512,8> (topK too
   // large) and falls through to Tier<1024,32>.  queryDispatchedMaxExperts()
@@ -2384,7 +2398,8 @@ void run(Data const& data, void* stream) {
   //
   //   Few experts (E < 160): split when K >= 8 and BS * K >= 1536, where the fused kernel's
   //   per-thread K-sized state dominates (up to 2.4x for E=128, K=22).
-  //   Sigmoid+bias policies (DeepSeekV3 nGroup=1, MiniMax2) with E >= 160: always split.
+  //   Sigmoid+bias and logit+bias policies (DeepSeekV3 nGroup=1, MiniMax2, LogitBiasSigmoid)
+  //   with E >= 160: always split.
   //   Other policies with E >= 160: split when BS > 64, or when E >= 512, 10 <= K <= 16 and
   //   BS >= 32. Below that the fused single-cluster kernel is faster than the scores kernel
   //   plus the PDL handoff.
@@ -2423,7 +2438,8 @@ void run(Data const& data, void* stream) {
     if (data.mNumExperts < NumExperts160Experts) {
       return data.mTopK >= 8 && data.mNumTokens * data.mTopK >= 1536;
     }
-    if (data.mPreprocessType == RoutingPreprocessType::SigmoidBias) {
+    if (data.mPreprocessType == RoutingPreprocessType::SigmoidBias ||
+        data.mPreprocessType == RoutingPreprocessType::LogitBias) {
       return true;
     }
     return data.mNumTokens > 64 || (data.mNumExperts >= 512 && data.mTopK >= 10 &&
@@ -2569,11 +2585,12 @@ void run(Data const& data, void* stream) {
     int numBlocksCoop = 0;
 
     if (canUseCoop) {
-      static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
+      int const smCount = tensorrt_llm::common::getMultiProcessorCount();
       coopLaunchSMCounts = getCoopLaunchSMCounts(smCount);
       numBlocksCoop = coopLaunchSMCounts.moeSms;
-      int const maxTokensCoop = (numBlocksCoop * numThreadsHist * 64) / data.mTopK;
-      useCoop = (data.mNumTokens <= maxTokensCoop);
+      int64_t const maxTokensCoop =
+          (int64_t{numBlocksCoop} * int64_t{numThreadsHist} * 64) / data.mTopK;
+      useCoop = (int64_t{data.mNumTokens} <= maxTokensCoop);
     }
 
     if (useCoop) {
@@ -2584,14 +2601,15 @@ void run(Data const& data, void* stream) {
       // only repeat the same writes.
       launchCoopKernel(mutableData, numBlocksCoop, numThreadsHist, stream);
     } else {
-      uint32_t const expandedIdxSize = data.mNumTokens * data.mTopK;
-      uint32_t const histogramEltsPerBlock = 8 * numThreadsHist;
-      uint32_t const offsetEltsPerBlock = NumEltsPerOffsetTilePerThread * numThreadsHist;
+      int64_t const expandedIdxSize = int64_t{data.mNumTokens} * int64_t{data.mTopK};
+      int64_t const histogramEltsPerBlock = int64_t{8} * int64_t{numThreadsHist};
+      int64_t const offsetEltsPerBlock =
+          int64_t{NumEltsPerOffsetTilePerThread} * int64_t{numThreadsHist};
 
-      int const numBlocksHistogram = std::min(
-          (expandedIdxSize + histogramEltsPerBlock - 1) / histogramEltsPerBlock, maxNumBlocks);
-      int const numBlocksOffsets =
-          std::min((expandedIdxSize + offsetEltsPerBlock - 1) / offsetEltsPerBlock, maxNumBlocks);
+      int const numBlocksHistogram = static_cast<int>(std::min<int64_t>(
+          (expandedIdxSize + histogramEltsPerBlock - 1) / histogramEltsPerBlock, maxNumBlocks));
+      int const numBlocksOffsets = static_cast<int>(std::min<int64_t>(
+          (expandedIdxSize + offsetEltsPerBlock - 1) / offsetEltsPerBlock, maxNumBlocks));
 
       launchHistogramKernel(mutableData, numBlocksHistogram, numThreadsHist, stream);
       launchOffsetsKernel(mutableData, numBlocksOffsets, numThreadsHist, stream);

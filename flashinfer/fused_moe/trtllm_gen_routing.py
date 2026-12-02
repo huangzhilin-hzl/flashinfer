@@ -31,9 +31,9 @@ from flashinfer.utils import (
     supported_compute_capability,
 )
 
-# The trtllm_gen_routing module is compiled for SM 10.x and 12.x only (same
-# gate as the fused_moe_trtllm_sm100 module the routing kernels ship in).
-_TRTLLM_GEN_ROUTING_SUPPORTED_CC = [100, 103, 107, 120, 121]
+# The trtllm_gen_routing module compiles for SM 9.0, 10.x, and 12.x (routing
+# kernels only — no SM100+ batched-GEMM cubin dependency).
+_TRTLLM_GEN_ROUTING_SUPPORTED_CC = [90, 100, 103, 107, 120, 121]
 
 
 def _max_num_ctas_in_batch_dim(
@@ -237,7 +237,7 @@ def trtllm_gen_routing(
         ``bfloat16``.
     routing_bias : Optional[torch.Tensor]
         Per-expert routing bias of shape ``(num_experts,)``, ``float32`` or
-        ``bfloat16`` (used by DeepSeekV3/MiniMax2-style methods).
+        ``bfloat16`` (used by DeepSeekV3/MiniMax2/LogitBiasSigmoid-style methods).
     routing_method : RoutingMethodType
         The routing method to run (all methods except ``Unspecified``).
     top_k : int
@@ -251,13 +251,14 @@ def trtllm_gen_routing(
         Expert-parallel shard description. ``local_num_experts`` defaults to
         ``num_experts``.
     routed_scaling_factor : float
-        Output weight scale (DeepSeekV3/MiniMax2-style methods).
+        Output weight scale (DeepSeekV3/MiniMax2/LogitBiasSigmoid-style methods).
     tile_tokens_dim : int
         Token-tile size the downstream grouped GEMM would use; must be a power
         of two. The permutation/padding outputs depend on it.
     norm_topk_prob : bool
-        Whether SigmoidRenorm renormalizes the selected probabilities. Only
-        consulted for ``RoutingMethodType.SigmoidRenorm``.
+        Whether to normalize the selected top-K probabilities by their sum
+        (consulted for ``RoutingMethodType.SigmoidRenorm`` and
+        ``RoutingMethodType.LogitBiasSigmoid``).
     enable_pdl : Optional[bool]
         Whether to launch with programmatic dependent launch. Defaults to
         auto-detection.

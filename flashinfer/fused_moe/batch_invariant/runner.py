@@ -115,10 +115,16 @@ def routing_term(routing: Any, cls: str) -> Tuple[Optional[Any], bool]:
         # the pre-routed modes never consult the method; the logits mode does (pack_inputs raises there too)
         return None, False
     else:
-        method = METHOD_OF_FLASHINFER[routing.method]
+        method_enum = RoutingMethodType(routing.method)
+        method = (
+            METHOD_OF_FLASHINFER[RoutingMethodType.Sigmoid]
+            if method_enum == RoutingMethodType.SigmoidRenorm
+            and not getattr(routing, "norm_topk_prob", True)
+            else METHOD_OF_FLASHINFER[method_enum]
+        )
         grouped_other = False
         grouped = (routing.n_group or 0) > 1 or (routing.topk_group or 0) > 1
-        if grouped and routing.method is RoutingMethodType.DeepSeekV3:
+        if grouped and method_enum == RoutingMethodType.DeepSeekV3:
             # the group-limited selection: a term of the class with the groups as parameters (its shape rule here;
             # the pre-routed modes never consult it)
             n_group, topk_group = (
@@ -136,7 +142,7 @@ def routing_term(routing: Any, cls: str) -> Tuple[Optional[Any], bool]:
             method = method.with_groups(n_group, topk_group)
         elif grouped:
             grouped_other = True
-        if routing.method is RoutingMethodType.Llama4 and routing.top_k != 1:
+        if method_enum == RoutingMethodType.Llama4 and routing.top_k != 1:
             raise unsupported(
                 cls,
                 f"Llama4 routing with top_k {routing.top_k}",

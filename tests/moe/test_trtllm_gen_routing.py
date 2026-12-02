@@ -33,6 +33,9 @@ Notes on test construction:
   than element-wise equality.
 """
 
+import os
+import subprocess
+import sys
 import zlib
 
 import pytest
@@ -40,6 +43,7 @@ import torch
 
 from flashinfer.fused_moe import trtllm_gen_routing
 from flashinfer.fused_moe.trtllm_gen_routing import (
+    _TRTLLM_GEN_ROUTING_SUPPORTED_CC,
     _max_num_ctas_in_batch_dim,
     get_trtllm_gen_routing_module,
 )
@@ -48,6 +52,7 @@ from flashinfer.utils import get_compute_capability
 
 from tests.moe.trtllm_gen_fused_moe_utils import (
     routing_reference_default,
+    routing_reference_logit_bias_sigmoid,
     routing_reference_minimax2,
     routing_reference_no_aux,
     routing_reference_renormalize,
@@ -66,9 +71,12 @@ WEIGHT_RTOL = 2e-2
 def require_supported_gpu():
     if not torch.cuda.is_available():
         pytest.skip("CUDA is required")
-    compute_capability = get_compute_capability(torch.device("cuda"))
-    if compute_capability[0] not in (10, 12):
-        pytest.skip("trtllm-gen routing requires SM100/SM103/SM107/SM120/SM121")
+    major, minor = get_compute_capability(torch.device("cuda"))
+    if major * 10 + minor not in _TRTLLM_GEN_ROUTING_SUPPORTED_CC:
+        pytest.skip(
+            f"trtllm-gen routing requires compute capability in "
+            f"{sorted(_TRTLLM_GEN_ROUTING_SUPPORTED_CC)}, got SM{major}{minor}"
+        )
 
 
 def stable_seed(*parts):
@@ -102,6 +110,37 @@ def make_bias(num_experts, dtype, seed):
     gen = torch.Generator().manual_seed(seed)
     perm = torch.randperm(num_experts, generator=gen)
     return ((perm.float() - num_experts / 2) / 64.0).to(dtype).cuda()
+
+
+def make_tie_free_logit_bias_inputs(
+    num_tokens, num_experts, logits_dtype, bias_dtype, seed
+):
+    """Construct (logits, bias) whose combined FP32 keys (logits + bias) are
+    strictly distinct per row and exact in both bf16 and fp32 (up to E=256 for bf16).
+
+    Target combined scores are a per-row permutation of multiples of 1/32 in
+    [-4, 4) (for E <= 256) and biases are multiples of 1/8 in [-1, 1], so
+    logits = combined - bias stay within [-5, 5] where bf16 resolves 1/32
+    exactly without rounding or ties.
+    """
+    assert num_experts <= 256 or logits_dtype != torch.bfloat16, (
+        "distinct-in-bf16 construction holds up to 256 experts; use float32 "
+        "logits beyond that"
+    )
+    gen = torch.Generator().manual_seed(seed)
+    perm = torch.argsort(torch.rand(num_tokens, num_experts, generator=gen), dim=1)
+    combined = (perm.float() - num_experts / 2) / 32.0
+    perm_b = torch.randperm(num_experts, generator=gen)
+    bias_f = ((perm_b % 17).float() - 8.0) / 8.0
+    logits_f = combined - bias_f.unsqueeze(0)
+    logits = logits_f.to(logits_dtype).cuda()
+    bias = bias_f.to(bias_dtype).cuda()
+    # Verify strict tie-freedom of the actual quantized FP32 keys.
+    check_keys, _ = torch.sort(logits.float() + bias.float(), dim=1)
+    assert (check_keys[:, 1:] > check_keys[:, :-1]).all(), (
+        "combined logits + bias must be strictly tie-free"
+    )
+    return logits, bias
 
 
 def check_selection(result, permute_info, ref_scores, top_k):
@@ -312,6 +351,633 @@ def test_minimax2_routing(
     )
 
 
+def route_logit_space_ref(
+    router_logits, routing_bias, top_k, routed_scaling_factor=1.0, norm_topk_prob=True
+):
+    """Exact PyTorch oracle for LogitBiasSigmoid (issue #9895)."""
+    logits = router_logits.float()
+    bias_f = routing_bias.float() if routing_bias is not None else 0.0
+    topk_ids = torch.topk(logits + bias_f, k=top_k, dim=-1).indices
+    topk_weights = torch.sigmoid(logits.gather(-1, topk_ids))
+    if norm_topk_prob:
+        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    topk_weights = topk_weights * routed_scaling_factor
+    return topk_ids.to(torch.int32), topk_weights.to(torch.bfloat16)
+
+
+def check_direct_selection(result, ref_ids, ref_weights):
+    """Compare topk_ids (set-equal per token) and topk_weights aligned by expert id."""
+    ids = result.topk_ids.long()
+    ref_ids_l = ref_ids.long()
+    ids_sorted, ids_order = torch.sort(ids, dim=1)
+    ref_sorted, ref_order = torch.sort(ref_ids_l, dim=1)
+    mismatched = (ids_sorted != ref_sorted).any(dim=1)
+    assert not mismatched.any(), (
+        f"expert selection mismatch on {int(mismatched.sum())}/{ids.shape[0]} tokens; "
+        f"first bad token {int(mismatched.nonzero()[0])}: "
+        f"got {ids_sorted[mismatched][0].tolist()}, "
+        f"want {ref_sorted[mismatched][0].tolist()}"
+    )
+    got_w = result.topk_weights.float().gather(1, ids_order)
+    want_w = ref_weights.float().gather(1, ref_order)
+    torch.testing.assert_close(got_w, want_w, atol=WEIGHT_ATOL, rtol=WEIGHT_RTOL)
+
+
+def make_logit_vs_sigmoid_discrimination_inputs(
+    num_tokens,
+    num_experts,
+    top_k,
+    logits_dtype=torch.float32,
+    bias_dtype=torch.bfloat16,
+):
+    """Construct tie-free inputs where:
+    1. LogitBiasSigmoid selects idx % 4 == 0 (all winners have nonzero bias +1.5).
+    2. Ignoring bias selects the disjoint set idx % 4 == 2 (higher raw logits, bias -3.0).
+    3. MiniMax2 (sigmoid+bias) selects the disjoint odd set idx % 2 == 1 (bias +3.0).
+    4. Leaking bias into weights (sigmoid(raw + bias) vs sigmoid(raw)) changes both
+       unnormalized and normalized weights well beyond tolerance.
+    """
+    assert num_experts % 4 == 0 and num_experts // 4 >= top_k and top_k <= 32
+    device = torch.device("cuda")
+    logits = torch.full(
+        (num_tokens, num_experts), -8.0, dtype=torch.float32, device=device
+    )
+    bias = torch.zeros(num_experts, dtype=torch.float32, device=device)
+    bias[0::4] = 1.5
+    bias[2::4] = -3.0
+    bias[1::2] = 3.0
+
+    quarter = num_experts // 4
+    half = num_experts // 2
+    t = torch.arange(num_tokens, device=device)[:, None]
+    j = torch.arange(top_k, device=device)[None, :]
+    win_idx = 4 * ((t + j) % quarter)
+    raw_decoy_idx = win_idx + 2
+    sigmoid_decoy_idx = 2 * ((t + j) % half) + 1
+
+    # True winners (% 4 == 0, bias=+1.5):
+    # j=0 has raw=-1.25 (logit+bias=+0.25, sigmoid(raw)=0.223 vs sigmoid(raw+bias)=0.562),
+    # j>=1 have raw in [+0.25, +1.1875] (logit+bias in [+1.75, +2.6875]).
+    # Wide raw-logit spread guarantees bias-leak changes normalized weights too.
+    win_vals_row = torch.where(
+        j == 0,
+        torch.full_like(j, -1.25, dtype=torch.float32),
+        0.25 + (j.float() - 1.0) * 0.03125,
+    )
+    win_vals = win_vals_row.expand(num_tokens, top_k)
+    # Bias-ignored decoys (% 4 == 2, bias=-3.0): raw in [+1.5, +2.46875] beats win_vals
+    # on raw logits, but logit+bias in [-1.5, -0.53125] loses to win_vals (>= +0.25).
+    raw_decoy_vals = (1.5 + j.float() * 0.03125).expand(num_tokens, top_k)
+    # MiniMax2 decoys (% 2 == 1, bias=+3.0): raw in [-3.75, -2.78125] gives
+    # logit+bias in [-0.75, +0.21875] (< +0.25), while sigmoid(raw)+bias in [3.023, 3.058]
+    # beats background (3.0003) and win_vals (<= 2.266).
+    sigmoid_decoy_vals = (-3.75 + j.float() * 0.03125).expand(num_tokens, top_k)
+
+    logits.scatter_(1, win_idx, win_vals)
+    logits.scatter_(1, raw_decoy_idx, raw_decoy_vals)
+    logits.scatter_(1, sigmoid_decoy_idx, sigmoid_decoy_vals)
+    return logits.to(logits_dtype), bias.to(bias_dtype)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 150])
+@pytest.mark.parametrize("num_experts,top_k", [(64, 4), (256, 8), (512, 22)])
+@pytest.mark.parametrize("tile_tokens_dim", [8, 32])
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+def test_logit_bias_sigmoid_routing(
+    num_tokens,
+    num_experts,
+    top_k,
+    tile_tokens_dim,
+    logits_dtype,
+    bias_dtype,
+    norm_topk_prob,
+):
+    if num_experts > 256 and logits_dtype == torch.bfloat16:
+        pytest.skip("tie-free logits construction needs float32 beyond 256 experts")
+    routed_scaling = 2.5
+    seed = stable_seed(
+        "logit_bias", num_tokens, num_experts, top_k, int(norm_topk_prob)
+    )
+    logits, bias = make_tie_free_logit_bias_inputs(
+        num_tokens, num_experts, logits_dtype, bias_dtype, seed
+    )
+    run_and_check(
+        RoutingMethodType.LogitBiasSigmoid,
+        lambda: routing_reference_logit_bias_sigmoid(
+            logits,
+            bias,
+            top_k,
+            num_experts,
+            tile_tokens_dim,
+            routed_scaling,
+            norm_topk_prob=norm_topk_prob,
+        ),
+        logits,
+        top_k,
+        tile_tokens_dim,
+        routing_bias=bias,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=norm_topk_prob,
+    )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k",
+    [
+        pytest.param(4, 128, 8, id="static_block"),
+        pytest.param(16, 128, 8, id="dyn_block"),
+        pytest.param(64, 128, 4, id="single_cluster"),
+        pytest.param(64, 256, 8, id="block_per_token_split"),
+        pytest.param(64, 640, 12, id="block_per_token_lane_owned"),
+        pytest.param(512, 256, 8, id="block_per_token_large_batch"),
+        pytest.param(2048, 256, 8, id="histogram_scores"),
+        pytest.param(2048, 640, 12, id="histogram_scores_lane_owned"),
+    ],
+)
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_logit_bias_sigmoid_selection_space_all_paths(
+    num_tokens, num_experts, top_k, norm_topk_prob, enable_pdl
+):
+    """Verify LogitBiasSigmoid selects in logit+bias space (diverging from both
+    raw-logit selection and MiniMax2's sigmoid+bias space) and computes unbiased
+    sigmoid weights even when winning experts have nonzero bias."""
+    routed_scaling = 2.5
+    logits, bias = make_logit_vs_sigmoid_discrimination_inputs(
+        num_tokens, num_experts, top_k, torch.float32, torch.bfloat16
+    )
+    ref_ids, ref_weights = route_logit_space_ref(
+        logits,
+        bias,
+        top_k,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=norm_topk_prob,
+    )
+    res_logit = trtllm_gen_routing(
+        logits,
+        bias,
+        RoutingMethodType.LogitBiasSigmoid,
+        top_k,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=norm_topk_prob,
+        enable_pdl=enable_pdl,
+    )
+    check_direct_selection(res_logit, ref_ids, ref_weights)
+    assert (res_logit.topk_ids % 4 == 0).all()
+
+    # Guard against silent aliasing with MiniMax2 (sigmoid+bias) and raw-logit selection.
+    if not enable_pdl and norm_topk_prob:
+        res_sigmoid = trtllm_gen_routing(
+            logits,
+            bias,
+            RoutingMethodType.MiniMax2,
+            top_k,
+            routed_scaling_factor=routed_scaling,
+            enable_pdl=False,
+        )
+        assert (res_sigmoid.topk_ids % 2 == 1).all()
+        raw_only_ids = torch.topk(logits, k=top_k, dim=-1).indices
+        assert (raw_only_ids % 4 == 2).all()
+
+
+@pytest.mark.parametrize("force_mode", ["auto", "on", "off"])
+def test_logit_bias_sigmoid_force_block_per_token_env(force_mode):
+    """Exercise FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN in a fresh subprocess because
+    the routing dispatcher caches that env var in a process-local static."""
+    script = """
+import torch
+from flashinfer.fused_moe import trtllm_gen_routing
+from flashinfer.tllm_enums import RoutingMethodType
+
+for num_tokens, num_experts, top_k in [(64, 256, 8), (512, 256, 8), (64, 640, 12)]:
+    device = torch.device("cuda")
+    logits = torch.full((num_tokens, num_experts), -8.0, dtype=torch.float32, device=device)
+    bias = torch.zeros(num_experts, dtype=torch.bfloat16, device=device)
+    bias[0::4] = 1.5
+    bias[2::4] = -3.0
+    bias[1::2] = 3.0
+    t = torch.arange(num_tokens, device=device)[:, None]
+    j = torch.arange(top_k, device=device)[None, :]
+    win_idx = 4 * ((t + j) % (num_experts // 4))
+    win_vals = torch.where(
+        j == 0,
+        torch.full_like(j, -1.25, dtype=torch.float32),
+        0.25 + (j.float() - 1.0) * 0.03125,
+    ).expand(num_tokens, top_k)
+    logits.scatter_(1, win_idx, win_vals)
+    logits.scatter_(1, win_idx + 2, (1.5 + j.float() * 0.03125).expand(num_tokens, top_k))
+    sig_idx = 2 * ((t + j) % (num_experts // 2)) + 1
+    logits.scatter_(1, sig_idx, (-3.75 + j.float() * 0.03125).expand(num_tokens, top_k))
+    for norm_topk_prob in (True, False):
+        scale = 2.5
+        res = trtllm_gen_routing(
+            logits,
+            bias,
+            RoutingMethodType.LogitBiasSigmoid,
+            top_k,
+            routed_scaling_factor=scale,
+            norm_topk_prob=norm_topk_prob,
+        )
+        assert (res.topk_ids % 4 == 0).all()
+        ref_ids = torch.topk(logits + bias.float(), k=top_k, dim=-1).indices
+        ref_w = torch.sigmoid(logits.gather(-1, ref_ids))
+        if norm_topk_prob:
+            ref_w = ref_w / (ref_w.sum(dim=-1, keepdim=True) + 1e-20)
+        ref_w = (ref_w * scale).to(torch.bfloat16)
+        got_ids, got_ord = torch.sort(res.topk_ids.long(), dim=1)
+        want_ids, want_ord = torch.sort(ref_ids.long(), dim=1)
+        assert torch.equal(got_ids, want_ids), f"id mismatch for {num_tokens=} {norm_topk_prob=}"
+        torch.testing.assert_close(
+            res.topk_weights.float().gather(1, got_ord),
+            ref_w.float().gather(1, want_ord),
+            atol=1e-2,
+            rtol=2e-2,
+        )
+"""
+    env = os.environ.copy()
+    env["FLASHINFER_ROUTING_FORCE_BLOCK_PER_TOKEN"] = force_mode
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, (
+        f"force_mode={force_mode} failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+@pytest.mark.parametrize("top_k", [1, 4])
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+def test_logit_bias_sigmoid_unnormalized_and_top1(top_k, logits_dtype):
+    """For norm_topk_prob=False (especially top_k=1), weights must be
+    sigmoid(raw_logit) * routed_scaling_factor rather than 1.0 * routed_scaling_factor."""
+    num_tokens, num_experts = 16, 64
+    routed_scaling = 2.5
+    device = torch.device("cuda")
+    # Tie-free combined logits+bias with negative raw logits so sigmoid(raw) < 1.0.
+    logits, bias = make_tie_free_logit_bias_inputs(
+        num_tokens,
+        num_experts,
+        logits_dtype,
+        torch.bfloat16,
+        stable_seed("unnorm_top1", top_k),
+    )
+    # Shift all logits by -1.0 (exact in bf16/fp32, preserves strict tie-freedom).
+    logits = (logits.float() - 1.0).to(logits_dtype)
+
+    for norm_topk_prob in (False, True):
+        ref_ids, ref_weights = route_logit_space_ref(
+            logits,
+            bias,
+            top_k,
+            routed_scaling_factor=routed_scaling,
+            norm_topk_prob=norm_topk_prob,
+        )
+        res = trtllm_gen_routing(
+            logits,
+            bias,
+            RoutingMethodType.LogitBiasSigmoid,
+            top_k,
+            routed_scaling_factor=routed_scaling,
+            norm_topk_prob=norm_topk_prob,
+        )
+        check_direct_selection(res, ref_ids, ref_weights)
+        if top_k == 1 and not norm_topk_prob:
+            # Verify weights are strictly distinct from routed_scaling (1.0 * scale).
+            assert (res.topk_weights.float() < routed_scaling - 0.1).any()
+
+    # Extreme negative logits: sigmoid underflows to 0.0; verify epsilon=1e-20 prevents NaN.
+    extreme_logits = torch.full(
+        (4, num_experts), -100.0, dtype=logits_dtype, device=device
+    )
+    for norm_topk_prob in (True, False):
+        res = trtllm_gen_routing(
+            extreme_logits,
+            bias,
+            RoutingMethodType.LogitBiasSigmoid,
+            top_k,
+            routed_scaling_factor=routed_scaling,
+            norm_topk_prob=norm_topk_prob,
+        )
+        assert torch.isfinite(res.topk_weights).all()
+        assert (res.topk_weights == 0).all()
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k",
+    [
+        pytest.param(4, 64, 1, id="warp_top1"),
+        pytest.param(4, 64, 4, id="warp_top4"),
+        pytest.param(64, 256, 1, id="block_top1"),
+        pytest.param(64, 256, 4, id="block_top4"),
+    ],
+)
+@pytest.mark.parametrize("logit_val", [-20.0, -30.0])
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+def test_logit_bias_sigmoid_negative_tail_sigmoid(
+    num_tokens, num_experts, top_k, logit_val, norm_topk_prob
+):
+    """Negative logits (-20, -30) still have representable nonzero BF16 sigmoid
+    weights and must not cancel to zero via 0.5 * tanh(0.5 * x) + 0.5."""
+    device = torch.device("cuda")
+    routed_scaling = 2.5
+    logits = torch.full(
+        (num_tokens, num_experts), -80.0, dtype=torch.float32, device=device
+    )
+    bias = torch.zeros(num_experts, dtype=torch.float32, device=device)
+    for k in range(top_k):
+        logits[:, k] = logit_val - 0.125 * k
+        bias[k] = 100.0 - 0.5 * k
+    ref_ids, ref_weights = route_logit_space_ref(
+        logits,
+        bias,
+        top_k,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=norm_topk_prob,
+    )
+    res = trtllm_gen_routing(
+        logits,
+        bias,
+        RoutingMethodType.LogitBiasSigmoid,
+        top_k,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=norm_topk_prob,
+    )
+    got_ids, got_ord = torch.sort(res.topk_ids.long(), dim=1)
+    want_ids, want_ord = torch.sort(ref_ids.long(), dim=1)
+    assert torch.equal(got_ids, want_ids)
+    got_w = res.topk_weights.float().gather(1, got_ord)
+    want_w = ref_weights.float().gather(1, want_ord)
+    assert (want_w > 0).all()
+    assert (got_w > 0).all(), "negative-tail sigmoid flushed representable weight to 0"
+    # Zero atol ensures any flushed zero fails immediately even for ~1e-13 weights.
+    torch.testing.assert_close(got_w, want_w, atol=0.0, rtol=WEIGHT_RTOL)
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts",
+    [
+        pytest.param(4, 64, id="warp"),
+        pytest.param(64, 128, id="cluster"),
+        pytest.param(64, 256, id="block_per_token"),
+        pytest.param(2048, 256, id="histogram"),
+    ],
+)
+def test_logit_bias_sigmoid_normalize_then_scale_precision(num_tokens, num_experts):
+    """Verify (w / (sum + eps)) * scale order matches PyTorch reference at the
+    1-ULP boundary where (w * scale) / (sum + eps) rounds to a different BF16 value."""
+    device = torch.device("cuda")
+    top_k = 7
+    routed_scaling = 9.43359375
+    logits = torch.full(
+        (num_tokens, num_experts), -10.0, dtype=torch.float32, device=device
+    )
+    bias = torch.zeros(num_experts, dtype=torch.float32, device=device)
+    for k in range(top_k):
+        logits[:, k] = 0.0  # sigmoid(0) == 0.5 exact
+        bias[k] = 2.0 + k * 0.03125
+    res = trtllm_gen_routing(
+        logits,
+        bias,
+        RoutingMethodType.LogitBiasSigmoid,
+        top_k,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=True,
+    )
+    expected = (
+        torch.tensor(0.5, dtype=torch.float32, device=device)
+        / (torch.tensor(3.5, dtype=torch.float32, device=device) + 1e-20)
+        * routed_scaling
+    ).to(torch.bfloat16)
+    assert expected.item() == 1.3515625
+    assert (res.topk_weights == expected).all(), (
+        f"expected exact BF16 {expected.item()}, got {res.topk_weights[0].tolist()}"
+    )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts",
+    [
+        pytest.param(4, 64, id="warp"),
+        pytest.param(64, 256, id="block_per_token"),
+        pytest.param(2048, 256, id="histogram"),
+    ],
+)
+def test_logit_bias_sigmoid_subnormal_bias_preserved(num_tokens, num_experts):
+    """FP32 subnormal bias must not be flushed to zero by -use_fast_math during selection."""
+    device = torch.device("cuda")
+    logits = torch.full(
+        (num_tokens, num_experts), -1.0, dtype=torch.float32, device=device
+    )
+    logits[:, 0] = 0.0
+    logits[:, 1] = 0.0
+    bias = torch.zeros(num_experts, dtype=torch.float32, device=device)
+    bias[1] = (
+        1e-40  # positive FP32 subnormal; FTZ would create a tie selecting expert 0
+    )
+    res = trtllm_gen_routing(
+        logits,
+        bias,
+        RoutingMethodType.LogitBiasSigmoid,
+        top_k=1,
+        routed_scaling_factor=1.0,
+        norm_topk_prob=True,
+    )
+    assert (res.topk_ids[:, 0] == 1).all(), (
+        f"expected subnormal bias to select expert 1, got {res.topk_ids[:4, 0].tolist()}"
+    )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts",
+    [
+        pytest.param(4, 64, id="warp"),
+        pytest.param(64, 256, id="block_per_token"),
+    ],
+)
+def test_logit_bias_sigmoid_tie_breaking(num_tokens, num_experts):
+    """Exact ties in logits + bias deterministically prefer smaller expert IDs."""
+    device = torch.device("cuda")
+    logits = torch.full(
+        (num_tokens, num_experts), -5.0, dtype=torch.float32, device=device
+    )
+    bias = torch.zeros(num_experts, dtype=torch.float32, device=device)
+    # Six experts tied at combined score 1.5; top_k=4 must select experts [2, 5, 9, 12].
+    tied_experts = [2, 5, 9, 12, 17, 23]
+    for i, e in enumerate(tied_experts):
+        bias[e] = 0.25 * (i + 1)
+        logits[:, e] = 1.5 - bias[e]
+    res = trtllm_gen_routing(
+        logits,
+        bias,
+        RoutingMethodType.LogitBiasSigmoid,
+        top_k=4,
+        routed_scaling_factor=1.0,
+        norm_topk_prob=False,
+    )
+    got_sorted, _ = torch.sort(res.topk_ids.long(), dim=1)
+    want = torch.tensor([2, 5, 9, 12], dtype=torch.long, device=device).expand(
+        num_tokens, 4
+    )
+    assert torch.equal(got_sorted, want)
+
+
+@pytest.mark.parametrize(
+    "case_id,routed_scaling,zero_weight_winner",
+    [
+        pytest.param("zero_scale", 0.0, False, id="zero_scale"),
+        pytest.param("neg_scale", -2.5, False, id="neg_scale"),
+        pytest.param("zero_weight_winner", 2.5, True, id="zero_weight_winner"),
+    ],
+)
+def test_logit_bias_sigmoid_scale_and_zero_weight_oracle(
+    case_id, routed_scaling, zero_weight_winner
+):
+    """Zero scale, negative scale, and zero-weight selected experts must preserve
+    selected expert IDs in both kernel outputs and the permutation oracle."""
+    num_tokens, num_experts, top_k, tile_tokens_dim = 16, 64, 4, 8
+    logits, bias = make_tie_free_logit_bias_inputs(
+        num_tokens,
+        num_experts,
+        torch.float32,
+        torch.bfloat16,
+        stable_seed("scale_zero", case_id),
+    )
+    if zero_weight_winner:
+        # Expert 0 has raw logit -100 (sigmoid underflows to 0) but huge bias +120 so it wins.
+        logits[:, 0] = -100.0
+        bias = bias.float()
+        bias[0] = 120.0
+        bias = bias.to(torch.bfloat16)
+    run_and_check(
+        RoutingMethodType.LogitBiasSigmoid,
+        lambda: routing_reference_logit_bias_sigmoid(
+            logits,
+            bias,
+            top_k,
+            num_experts,
+            tile_tokens_dim,
+            routed_scaling,
+            norm_topk_prob=True,
+        ),
+        logits,
+        top_k,
+        tile_tokens_dim,
+        routing_bias=bias,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "routing_method,n_group,topk_group",
+    [
+        pytest.param(RoutingMethodType.MiniMax2, 0, 0, id="minimax2"),
+        pytest.param(RoutingMethodType.DeepSeekV3, 1, 1, id="deepseek_ungrouped"),
+    ],
+)
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k",
+    [
+        pytest.param(4, 64, 4, id="warp"),
+        pytest.param(64, 128, 4, id="cluster"),
+        pytest.param(64, 256, 8, id="block_per_token"),
+    ],
+)
+def test_sigmoid_bias_none_bias_safe(
+    routing_method, n_group, topk_group, num_tokens, num_experts, top_k
+):
+    """MiniMax2 and ungrouped DeepSeekV3 (SigmoidBiasPreprocess) must safely handle
+    routing_bias=None without dereferencing a null pointer on warp and block paths."""
+    routed_scaling = 2.5
+    tile_tokens_dim = 8
+    seed = stable_seed(
+        "sigmoid_none_bias", int(routing_method), num_tokens, num_experts, top_k
+    )
+    logits = make_logits(num_tokens, num_experts, torch.float32, seed)
+    run_and_check(
+        routing_method,
+        lambda: routing_reference_minimax2(
+            logits, None, top_k, num_experts, tile_tokens_dim, routed_scaling
+        ),
+        logits,
+        top_k,
+        tile_tokens_dim,
+        routing_bias=None,
+        n_group=n_group,
+        topk_group=topk_group,
+        routed_scaling_factor=routed_scaling,
+    )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k",
+    [
+        pytest.param(2, 64, 4, id="static_block"),
+        pytest.param(12, 64, 4, id="dyn_block"),
+        pytest.param(64, 128, 4, id="single_cluster"),
+        pytest.param(64, 256, 8, id="block_per_token_split"),
+        pytest.param(512, 256, 8, id="block_per_token_large"),
+        pytest.param(2048, 256, 8, id="histogram_scores"),
+    ],
+)
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+def test_logit_bias_sigmoid_none_bias(num_tokens, num_experts, top_k, norm_topk_prob):
+    """routing_bias=None must safely treat bias as 0.0 across every kernel path."""
+    routed_scaling = 1.75
+    seed = stable_seed("none_bias", num_tokens, num_experts, top_k, int(norm_topk_prob))
+    logits = make_logits(num_tokens, num_experts, torch.float32, seed)
+    ref_ids, ref_weights = route_logit_space_ref(
+        logits,
+        None,
+        top_k,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=norm_topk_prob,
+    )
+    res = trtllm_gen_routing(
+        logits,
+        None,
+        RoutingMethodType.LogitBiasSigmoid,
+        top_k,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=norm_topk_prob,
+    )
+    check_direct_selection(res, ref_ids, ref_weights)
+
+
+@pytest.mark.parametrize("num_tokens", [1, 16, 64, 512, 2048])
+@pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("bias_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+def test_logit_bias_sigmoid_nemotron_512e_k22(
+    num_tokens, logits_dtype, bias_dtype, norm_topk_prob
+):
+    """Nemotron Super V3 shape Tier<512, 22> across BF16/FP32 logits and bias."""
+    num_experts, top_k, routed_scaling = 512, 22, 2.5
+    logits, bias = make_logit_vs_sigmoid_discrimination_inputs(
+        num_tokens, num_experts, top_k, logits_dtype, bias_dtype
+    )
+    ref_ids, ref_weights = route_logit_space_ref(
+        logits,
+        bias,
+        top_k,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=norm_topk_prob,
+    )
+    res = trtllm_gen_routing(
+        logits,
+        bias,
+        RoutingMethodType.LogitBiasSigmoid,
+        top_k,
+        routed_scaling_factor=routed_scaling,
+        norm_topk_prob=norm_topk_prob,
+    )
+    check_direct_selection(res, ref_ids, ref_weights)
+
+
 @pytest.mark.parametrize("num_tokens", [1, 8, 150])
 @pytest.mark.parametrize("num_experts", [16, 128])
 @pytest.mark.parametrize("tile_tokens_dim", [8, 32])
@@ -420,6 +1086,7 @@ def test_invalid_group_args_rejected():
         # rather than hand back uninitialized slots.
         pytest.param(RoutingMethodType.DeepSeekV3, 1, 1, id="DeepSeekV3_no_groups"),
         pytest.param(RoutingMethodType.MiniMax2, 0, 0, id="MiniMax2"),
+        pytest.param(RoutingMethodType.LogitBiasSigmoid, 0, 0, id="LogitBiasSigmoid"),
         pytest.param(RoutingMethodType.Renormalize, 0, 0, id="Renormalize"),
         pytest.param(RoutingMethodType.Llama4, 0, 0, id="Llama4"),
     ],
@@ -474,6 +1141,7 @@ def check_ep_shard(
     tile_tokens_dim,
     local_expert_offset,
     local_num_experts,
+    ref_scores=None,
 ):
     """Shard-aware counterpart to check_selection/check_permutation."""
     device = result.topk_ids.device
@@ -506,6 +1174,15 @@ def check_ep_shard(
     assert (active.sum(dim=1) == in_shard.sum(dim=1)).all(), (
         "number of unmasked slots per token disagrees with the oracle"
     )
+
+    if ref_scores is not None and active.any():
+        ref_w = ref_scores.to(device).float().gather(1, got_ids.clamp(min=0))
+        torch.testing.assert_close(
+            result.topk_weights.float()[active],
+            ref_w[active],
+            atol=WEIGHT_ATOL,
+            rtol=WEIGHT_RTOL,
+        )
 
     # Expected padded layout: the oracle's global histogram, re-padded over the
     # local experts only.
@@ -559,7 +1236,7 @@ def run_and_check_ep_shard(
     routing_bias=None,
     **kwargs,
 ):
-    permute_info, _ = reference()
+    permute_info, ref_scores = reference()
     result = trtllm_gen_routing(
         logits,
         routing_bias,
@@ -578,6 +1255,7 @@ def run_and_check_ep_shard(
         tile_tokens_dim,
         local_expert_offset,
         local_num_experts,
+        ref_scores=ref_scores,
     )
 
 
@@ -674,6 +1352,121 @@ def test_ep_shard_deepseekv3(
         topk_group=topk_group,
         routed_scaling_factor=routed_scaling_factor,
     )
+
+
+@pytest.mark.parametrize("num_tokens", [8, 150])
+@pytest.mark.parametrize("tile_tokens_dim", [8, 32])
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+@pytest.mark.parametrize(
+    "num_experts,top_k,local_expert_offset,local_num_experts", EP_SHARD_CASES
+)
+def test_ep_shard_logit_bias_sigmoid(
+    num_experts,
+    top_k,
+    local_expert_offset,
+    local_num_experts,
+    num_tokens,
+    tile_tokens_dim,
+    norm_topk_prob,
+):
+    """EP shards through the LogitBiasSigmoid routingCustom path."""
+    seed = stable_seed(
+        "ep_lb",
+        num_experts,
+        top_k,
+        local_expert_offset,
+        num_tokens,
+        int(norm_topk_prob),
+    )
+    logits, bias = make_tie_free_logit_bias_inputs(
+        num_tokens, num_experts, torch.float32, torch.bfloat16, seed
+    )
+    routed_scaling_factor = 2.5
+    run_and_check_ep_shard(
+        RoutingMethodType.LogitBiasSigmoid,
+        lambda: routing_reference_logit_bias_sigmoid(
+            logits,
+            bias,
+            top_k,
+            num_experts,
+            tile_tokens_dim,
+            routed_scaling_factor,
+            norm_topk_prob=norm_topk_prob,
+        ),
+        logits,
+        top_k,
+        tile_tokens_dim,
+        local_expert_offset,
+        local_num_experts,
+        routing_bias=bias,
+        routed_scaling_factor=routed_scaling_factor,
+        norm_topk_prob=norm_topk_prob,
+    )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,num_experts,top_k",
+    [
+        pytest.param(4, 128, 8, id="static_block"),
+        pytest.param(64, 256, 8, id="block_per_token_split"),
+        pytest.param(2048, 256, 8, id="histogram_scores"),
+    ],
+)
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_logit_bias_sigmoid_cudagraph_replay(
+    num_tokens, num_experts, top_k, norm_topk_prob, enable_pdl
+):
+    """Public-API CUDA graph capture and replay with in-place logits and bias mutation."""
+    tile_tokens_dim = 32
+    routed_scaling = 2.5
+
+    logits, bias = make_logit_vs_sigmoid_discrimination_inputs(
+        num_tokens, num_experts, top_k, torch.float32, torch.bfloat16
+    )
+
+    def invoke():
+        return trtllm_gen_routing(
+            logits,
+            bias,
+            RoutingMethodType.LogitBiasSigmoid,
+            top_k,
+            routed_scaling_factor=routed_scaling,
+            tile_tokens_dim=tile_tokens_dim,
+            norm_topk_prob=norm_topk_prob,
+            enable_pdl=enable_pdl,
+        )
+
+    # Warmup before capture (compiles JIT module and primes caching allocator).
+    invoke()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured_res = invoke()
+
+    # Replay twice with tie-free mutated logits AND mutated bias so the graph must
+    # actually re-read both buffers rather than reusing stale captured values.
+    for step in range(2):
+        new_logits, new_bias = make_tie_free_logit_bias_inputs(
+            num_tokens,
+            num_experts,
+            torch.float32,
+            torch.bfloat16,
+            stable_seed("cg", step, num_tokens, int(norm_topk_prob), int(enable_pdl)),
+        )
+        logits.copy_(new_logits)
+        bias.copy_(new_bias)
+        graph.replay()
+        torch.cuda.synchronize()
+
+        ref_ids, ref_w = route_logit_space_ref(
+            logits,
+            bias,
+            top_k,
+            routed_scaling_factor=routed_scaling,
+            norm_topk_prob=norm_topk_prob,
+        )
+        check_direct_selection(captured_res, ref_ids, ref_w)
 
 
 @pytest.mark.parametrize("enable_pdl", [False, True])

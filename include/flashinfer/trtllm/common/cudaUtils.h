@@ -32,6 +32,8 @@
 #endif
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cinttypes>
 #include <cstdlib>
@@ -283,6 +285,14 @@ inline __device__ float2 operator-(float2 a, float b) { return make_float2(a.x -
 inline int getSMVersion() {
   int device{-1};
   FLASHINFER_CHECK(cudaGetDevice(&device) == cudaSuccess, "cudaGetDevice failed");
+  static constexpr int kMaxCachedDevices = 64;
+  static std::array<std::atomic<int>, kMaxCachedDevices> cache{};
+  if (device >= 0 && device < kMaxCachedDevices) {
+    int const cached = cache[device].load(std::memory_order_relaxed);
+    if (cached > 0) {
+      return cached;
+    }
+  }
   int sm_major = 0;
   int sm_minor = 0;
   FLASHINFER_CHECK(
@@ -291,16 +301,31 @@ inline int getSMVersion() {
   FLASHINFER_CHECK(
       cudaDeviceGetAttribute(&sm_minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess,
       "cudaDeviceGetAttribute(ComputeCapabilityMinor) failed");
-  return sm_major * 10 + sm_minor;
+  int const version = sm_major * 10 + sm_minor;
+  if (device >= 0 && device < kMaxCachedDevices) {
+    cache[device].store(version, std::memory_order_relaxed);
+  }
+  return version;
 }
 
 inline int getMultiProcessorCount() {
   int device{-1};
   FLASHINFER_CHECK(cudaGetDevice(&device) == cudaSuccess, "cudaGetDevice failed");
+  static constexpr int kMaxCachedDevices = 64;
+  static std::array<std::atomic<int>, kMaxCachedDevices> cache{};
+  if (device >= 0 && device < kMaxCachedDevices) {
+    int const cached = cache[device].load(std::memory_order_relaxed);
+    if (cached > 0) {
+      return cached;
+    }
+  }
   int count = 0;
   FLASHINFER_CHECK(
       cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device) == cudaSuccess,
       "cudaDeviceGetAttribute(MultiProcessorCount) failed");
+  if (device >= 0 && device < kMaxCachedDevices) {
+    cache[device].store(count, std::memory_order_relaxed);
+  }
   return count;
 }
 

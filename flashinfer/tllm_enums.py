@@ -28,8 +28,10 @@ class RoutingMethodType(IntEnum):
     Sigmoid = (8,)
     # TopKSigmoid: TopK -> Sigmoid (no renormalization)
     TopKSigmoid = (9,)
+    # LogitBiasSigmoid: Logit + Bias -> TopK -> Sigmoid(unbiased logit) -> optional ScaledSumNormalize
+    LogitBiasSigmoid = (10,)
     # Unspecified
-    Unspecified = (10,)
+    Unspecified = (11,)
 
     # Eval-safe repr (``RoutingMethodType.Default`` rather than IntEnum's default
     # ``<RoutingMethodType.Default: 0>``) so configs that embed this member
