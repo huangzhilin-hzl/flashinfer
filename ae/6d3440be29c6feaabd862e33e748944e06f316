@@ -1,0 +1,25 @@
+flashinfer/fused_moe/api.py
+  s_930ea378b43f7a::t_cbe593f6de40e3 121-124,140,152-153,3395
+flashinfer/fused_moe/batch_invariant/spec.py
+  s_930ea378b43f7a::t_f36babc4711334 300
+tests/moe/test_unified_moe_fuzz.py
+  s_930ea378b43f7a::t_e585d54bf7c3b9 1577,1628-1633,2552-2559
+tests/moe/trtllm_gen_fused_moe_utils.py
+  s_930ea378b43f7a::t_7d7bc23e93a302 2780-2815,4052-4061
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ae6d3440be29c6feaabd862e33e748944e06f316",
+  "prompts": {},
+  "sessions": {
+    "s_930ea378b43f7a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23551-62b7-7821-9d06-f1d151647bb2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
