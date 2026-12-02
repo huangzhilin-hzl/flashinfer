@@ -1,0 +1,49 @@
+benchmarks/routines/unified_moe.py
+  s_930ea378b43f7a::t_f461c8ffdfd9a3 37,48,140-141,775
+docs/api/fused_moe.rst
+  s_930ea378b43f7a::t_c4fb9c2206d135 326-327
+docs/design_docs/flashinfer_moe_api.md
+  s_4c167d5a4145aa::t_2879e6b18c35e1 917
+flashinfer/fused_moe/__init__.py
+  s_930ea378b43f7a::t_17f1e38e201e00 71,128,419-420
+flashinfer/fused_moe/api.py
+  s_398d2d50cdfdbb::t_488f73ecae1e2b 1939-1956,4170,4222,4315
+flashinfer/fused_moe/cutile/fp8.py
+  s_4c167d5a4145aa::t_1fecd922d7ce66 15,66,122,301-330,663-672,678-687,691-785,805,823-831,847-849,851-878,920,939,965-1001,1008,1022,1046-1051,1114,1144,1175,1203,1234,1262,1294,1327,1600,1610-1618,1640-1650,1680,1695-1710,1727-1732,1768,1792,1820,1844,1871-1876,1902,1941-1948,2040,2042-2047,2062-2066,2097,2288-2289,2320,2376
+flashinfer/fused_moe/layer.py
+  s_930ea378b43f7a::t_544e871e36f0e7 63,113,173,227
+flashinfer/fused_moe/prepare.py
+  s_398d2d50cdfdbb::t_e124b8f51be719 1461-1465,1618-1619
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a5b9db41b374ba39748598bd90a8cceaba29f70a",
+  "prompts": {},
+  "sessions": {
+    "s_398d2d50cdfdbb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23551-5ae5-7853-b754-45f632f8803f",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_4c167d5a4145aa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23551-7a5e-7102-9305-caed1111ede9",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_930ea378b43f7a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23551-62b7-7821-9d06-f1d151647bb2",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
