@@ -1,0 +1,19 @@
+benchmarks/routines/moe.py
+  s_7cddb2782f55f4::t_a0cb1252fe9313 504-506
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c2292a7aeed04329eb9e9578e79e8ea3dd34e10e",
+  "prompts": {},
+  "sessions": {
+    "s_7cddb2782f55f4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23551-6a9e-7be2-80ff-a161c8377f1c",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
