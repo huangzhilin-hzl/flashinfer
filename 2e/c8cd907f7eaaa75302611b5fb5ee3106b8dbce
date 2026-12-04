@@ -1,0 +1,37 @@
+flashinfer/fused_moe/layer.py
+  h_65d95dfcbf63bf 64,117,181,238
+tests/moe/test_unified_moe_cutile.py
+  h_65d95dfcbf63bf 28-29,1206-1207,2138-2143,2193-2194,2199-2200,2230,2243,2262-2263,2272-2277,2283-2290,2292-2320,2360-2364,2366-2368,2371-2373,2377-2380,2389,2412-2425,2441-2446,2455-2611,2633,2636,2638-2655,2657,2664-2672,2687-2692
+  h_65d95dfcbf63bf 2612-2632,2634-2635,2637,2656
+docs/design_docs/flashinfer_moe_api.md
+  h_65d95dfcbf63bf 918
+flashinfer/fused_moe/prepare.py
+  h_65d95dfcbf63bf 1461-1465,1618-1619
+flashinfer/fused_moe/api.py
+  h_65d95dfcbf63bf 1939-1956,4550,4605,4718
+benchmarks/README.md
+  h_65d95dfcbf63bf 142,144-145
+flashinfer/fused_moe/cutile/fp4.py
+  h_65d95dfcbf63bf 932,936-940,957,974-991
+flashinfer/fused_moe/runners.py
+  h_65d95dfcbf63bf 4305-4308,4313-4319,4452-4453,4456,4459,4617-4621,4628-4632,4754-4768
+flashinfer/fused_moe/__init__.py
+  h_65d95dfcbf63bf 73,133,447-448
+flashinfer/fused_moe/cutile/fp8.py
+  h_65d95dfcbf63bf 15,40-44,647-731,751,769-777,793-795,797-813,855,874,900-927,934,948,972-977,1040,1070,1101,1129,1160,1188,1220,1253,1526,1536-1544,1566-1576,1621-1636,1653-1658,1694,1718,1746,1770,1797-1804,1830,1961-1970,2016,2112-2113
+benchmarks/routines/unified_moe.py
+  h_65d95dfcbf63bf 47,139,773
+docs/api/fused_moe.rst
+  h_65d95dfcbf63bf 326-327
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2ec8cd907f7eaaa75302611b5fb5ee3106b8dbce",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
