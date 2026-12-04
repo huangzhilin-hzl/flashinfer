@@ -1,0 +1,18 @@
+flashinfer/fused_moe/cutile/fp8.py
+  h_65d95dfcbf63bf 66,120,300,303-308,310-311,315-321,325-326,330-352,360,366,406,649-658,664-673,1489,1698-1700,1702-1717,1721-1730,1733-1742,1745-1757,1761-1766,1848,1869-1873,2010-2019,2021-2028,2031-2056,2058,2097-2098,2129,2185
+flashinfer/fused_moe/runners.py
+  h_65d95dfcbf63bf 3465-3469
+tests/moe/test_unified_moe_cutile.py
+  h_65d95dfcbf63bf 2407-2511
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f7f45c6ee491d98872d228ea2379ae86254fbba1",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
