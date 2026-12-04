@@ -15,6 +15,7 @@
  */
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 
 #include "flashinfer/trtllm/fused_moe/runner.h"
 #include "tvm_ffi_utils.h"
@@ -65,6 +66,7 @@ void trtllm_gen_routing(TensorView routing_logits, Optional<TensorView> routing_
                         double routed_scaling_factor, int64_t tile_tokens_dim,
                         int64_t routing_method_type, bool norm_topk_prob, bool enable_pdl) {
   CHECK_INPUT(routing_logits);
+  ffi::CUDADeviceGuard device_guard(routing_logits.device().device_id);
   CHECK_DIM(2, routing_logits);
   TVM_FFI_ICHECK(routing_logits.dtype() == dl_float32 || routing_logits.dtype() == dl_bfloat16)
       << "routing_logits must be float32 or bfloat16";
@@ -132,6 +134,16 @@ void trtllm_gen_routing(TensorView routing_logits, Optional<TensorView> routing_
   }
 
   // Output buffer validation. Sizes mirror FusedMoeLauncher::prepare_routing_common().
+  // Check 64-bit bounds before narrowing to the int32 permutation ABI.
+  constexpr int64_t kInt32Max = std::numeric_limits<int32_t>::max();
+  TVM_FFI_ICHECK_LE(num_tokens, kInt32Max) << "num_tokens exceeds INT32_MAX";
+  TVM_FFI_ICHECK_LE(num_tokens, kInt32Max / total_experts_per_token)
+      << "num_tokens * (top_k + num_fused_shared_experts) exceeds INT32_MAX";
+  int64_t const expanded_count = num_tokens * total_experts_per_token;
+  int64_t const filled_experts = std::min<int64_t>(total_num_experts, expanded_count);
+  int64_t const max_ctas_64 = filled_experts + (expanded_count - filled_experts) / tile_tokens_dim;
+  TVM_FFI_ICHECK_LE(max_ctas_64, kInt32Max / tile_tokens_dim)
+      << "max_num_padded_tokens exceeds INT32_MAX";
   int32_t const max_num_ctas = Routing::getMaxNumCtasInBatchDim(num_tokens, total_experts_per_token,
                                                                 total_num_experts, tile_tokens_dim);
   int32_t const max_num_padded_tokens = Routing::getMaxPermutedPaddedCount(

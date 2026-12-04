@@ -1020,6 +1020,17 @@ def gen_all_modules(
             jit_specs.extend(gen_cake_selective_state_update_modules("sm_100a"))
         if has_cake_selective_state_update_sm103a:
             jit_specs.extend(gen_cake_selective_state_update_modules("sm_103a"))
+        if any(
+            (
+                has_sm90,
+                has_sm100,
+                has_sm103,
+                has_sm107,
+                has_sm120,
+                has_sm121,
+            )
+        ):
+            jit_specs.append(gen_trtllm_gen_routing_module())
         if has_sm90:
             jit_specs.append(gen_gemm_sm90_module())
             # fp8 blockscale GEMM (SM90)
@@ -1060,7 +1071,6 @@ def gen_all_modules(
             jit_specs.append(gen_gemm_sm100_module())
             jit_specs.append(gen_gemm_sm100_module_cutlass_nvfp4_svdquant())
             jit_specs.append(gen_trtllm_gen_fused_moe_sm100_module())
-            jit_specs.append(gen_trtllm_gen_routing_module())
         if has_sm100 or has_sm103 or has_sm107 or has_sm110:
             # SM107 (via SM100f) and SM110 load this SM100-named FP8 GEMM too.
             jit_specs.append(gen_gemm_sm100_module_cutlass_fp8())
@@ -1097,7 +1107,6 @@ def gen_all_modules(
             jit_specs.append(gen_trtllm_gen_gemm_module(enable_rubin=True))
             jit_specs.append(gen_trtllm_low_latency_gemm_module(enable_rubin=True))
             jit_specs.append(gen_trtllm_gen_fused_moe_sm100_module(enable_rubin=True))
-            jit_specs.append(gen_trtllm_gen_routing_module())
         if has_sm107a_exact:
             # Small-M MXFP8 "specialized" GEMM backend: sm_107a-exact (fused
             # scaled cvt + DSMEM cluster reductions), so it ships pre-built

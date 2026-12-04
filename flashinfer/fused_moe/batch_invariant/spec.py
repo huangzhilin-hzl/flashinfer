@@ -324,7 +324,7 @@ METHODS: Dict[str, RoutingMethod] = _Methods(
 #: logits and weights by them; ``Llama4`` (the runner requires ``top_k = 1``, as TRTLLM-Gen's kernel) and ``TopKSigmoid``
 #: select on the logits and weight by their sigmoid; ``DeepSeekV3`` is the ``n_group <= 1`` method here, and the runner
 #: builds its grouped form from ``n_group`` / ``topk_group`` (``SIGMOID_BIAS_RENORM_SCALED.with_groups``). The values
-#: absent here (``MiniMax2``: its renormalisation adds an epsilon, another term) have no method in this module.
+#: absent here (``MiniMax2``, ``LogitBiasSigmoid``: their renormalisation adds an epsilon, another term) have no method in this module.
 METHOD_OF_FLASHINFER: Dict[RoutingMethodType, RoutingMethod] = {
     RoutingMethodType.Default: SOFTMAX,
     RoutingMethodType.Renormalize: SOFTMAX_RENORM,

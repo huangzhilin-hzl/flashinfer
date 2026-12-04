@@ -1474,16 +1474,19 @@ class FusedMoeLauncher {
   // Routing logits [num_tokens, num_experts]
   void check_routing_logits() const {
     if (routing_logits.has_value()) {
+      auto const& logits = routing_logits.value();
+      CHECK_CUDA(logits);
+      CHECK_CONTIGUOUS(logits);
+      CHECK_DEVICE(logits, hidden_states);
       // Check shape
-      TVM_FFI_ICHECK_EQ(routing_logits.value().ndim(), 2) << "routing_logits must be 2D.";
-      TVM_FFI_ICHECK_EQ(routing_logits.value().size(0), hidden_states.size(0))
+      TVM_FFI_ICHECK_EQ(logits.ndim(), 2) << "routing_logits must be 2D.";
+      TVM_FFI_ICHECK_EQ(logits.size(0), hidden_states.size(0))
           << "routing_logits and hidden_states must have the same number of tokens.";
-      TVM_FFI_ICHECK_EQ(routing_logits.value().size(1), args->num_experts)
+      TVM_FFI_ICHECK_EQ(logits.size(1), args->num_experts)
           << "routing_logits dim1 must match num_experts.";
 
       // Check dtype
-      TVM_FFI_ICHECK(routing_logits.value().dtype() == dl_float32 ||
-                     routing_logits.value().dtype() == dl_bfloat16)
+      TVM_FFI_ICHECK(logits.dtype() == dl_float32 || logits.dtype() == dl_bfloat16)
           << "routing_logits must be float or bfloat16.";
     }
   }
@@ -1513,12 +1516,14 @@ class FusedMoeLauncher {
   // Routing bias [num_experts]
   void check_routing_bias_shape() const {
     if (routing_bias.has_value()) {
-      TVM_FFI_ICHECK(routing_bias.value().dtype() == dl_bfloat16 ||
-                     routing_bias.value().dtype() == dl_float32)
+      auto const& bias = routing_bias.value();
+      CHECK_CUDA(bias);
+      CHECK_CONTIGUOUS(bias);
+      CHECK_DEVICE(bias, hidden_states);
+      TVM_FFI_ICHECK(bias.dtype() == dl_bfloat16 || bias.dtype() == dl_float32)
           << "routing_bias must be bfloat16 or float.";
-      TVM_FFI_ICHECK_EQ(routing_bias.value().ndim(), 1) << "routing_bias must be 1D.";
-      TVM_FFI_ICHECK_EQ(routing_bias.value().size(0), args->num_experts)
-          << "routing_bias has incorrect shape.";
+      TVM_FFI_ICHECK_EQ(bias.ndim(), 1) << "routing_bias must be 1D.";
+      TVM_FFI_ICHECK_EQ(bias.size(0), args->num_experts) << "routing_bias has incorrect shape.";
     }
   }
 
@@ -1640,6 +1645,14 @@ class FusedMoeLauncher {
 
     if (routing_bias.has_value()) {
       check_routing_bias_shape();
+    }
+
+    if (routing_input_mode_ == RoutingInputMode::FromLogits) {
+      auto const method = static_cast<RoutingMethodType>(routing_method_type);
+      if (method == RoutingMethodType::LogitBiasSigmoid || method == RoutingMethodType::MiniMax2) {
+        TVM_FFI_ICHECK(args->n_group <= 1 && args->topk_group <= 1)
+            << "Current routing kernel (no groups) only supports n_group <= 1 and topk_group <= 1.";
+      }
     }
   }
 
@@ -2382,6 +2395,7 @@ class StagedMoeLauncher : public FusedMoeLauncher {
   void prepare_moe(int64_t& /*moe_tactic*/) override {}
 
   void run_routing_kernel(bool enable_pdl, bool use_routing_scales_on_input = false) {
+    ffi::CUDADeviceGuard device_guard(hidden_states.device().device_id);
     RoutingRunner routing_runner(tile_tokens_dim);
     cudaStream_t routing_stream = get_stream(hidden_states.device());
     bool const has_precomputed_indices = expert_indices.ndim() == 2 && expert_indices.size(0) > 0;
@@ -3469,6 +3483,7 @@ Array<Optional<Tensor>> trtllm_moe_run_routing(
                                                         top_k, local_num_experts);
   (void)config;
 
+  ffi::CUDADeviceGuard device_guard(hidden_states.device().device_id);
   auto launcher = make_bf16_staged_launcher(
       routing_logits, routing_bias, expert_indices, expert_weights, hidden_states, gemm1_weights,
       gemm2_weights, num_experts, top_k, n_group, topk_group, intermediate_size,
@@ -3731,6 +3746,7 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_nvfp4(
                                                         top_k, local_num_experts);
   (void)config;
 
+  ffi::CUDADeviceGuard device_guard(hidden_states.device().device_id);
   auto launcher = make_fp4_nvfp4_staged_launcher(
       routing_logits, routing_bias, expert_indices, expert_weights, hidden_states,
       hidden_states_scale, gemm1_weights, gemm1_weights_scale, gemm2_weights, gemm2_weights_scale,
@@ -3806,6 +3822,7 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_mxfp4_mxfp8(
                                                         top_k, local_num_experts);
   (void)config;
 
+  ffi::CUDADeviceGuard device_guard(hidden_states.device().device_id);
   auto launcher = make_fp4_mxfp4_mxfp8_staged_launcher(
       routing_logits, routing_bias, expert_indices, expert_weights, hidden_states,
       hidden_states_scale, gemm1_weights, gemm1_weights_scale, gemm2_weights, gemm2_weights_scale,
@@ -3865,6 +3882,7 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp4_mxfp4_bf16(
                                                         top_k, local_num_experts);
   (void)config;
 
+  ffi::CUDADeviceGuard device_guard(hidden_states.device().device_id);
   auto launcher = make_fp4_mxfp4_bf16_staged_launcher(
       routing_logits, routing_bias, expert_indices, expert_weights, hidden_states, gemm1_weights,
       gemm1_weights_scale, gemm2_weights, gemm2_weights_scale, output1_scale_scalar,
@@ -3915,6 +3933,10 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp8_per_tensor(
                                                         top_k, local_num_experts);
   (void)config;
 
+  TVM_FFI_ICHECK(!use_routing_scales_on_input ||
+                 static_cast<RoutingMethodType>(routing_method_type) == RoutingMethodType::Llama4)
+      << "use_routing_scales_on_input is only supported for Llama4 routing.";
+  ffi::CUDADeviceGuard device_guard(hidden_states.device().device_id);
   auto launcher = make_fp8_per_tensor_staged_launcher(
       routing_logits, routing_bias, expert_indices, expert_weights, hidden_states, gemm1_weights,
       output1_scale_scalar, output1_scale_gate_scalar, gemm2_weights, output2_scale_scalar,
@@ -3967,6 +3989,7 @@ Array<Optional<Tensor>> trtllm_moe_run_routing_fp8_block_scale(
                                                         top_k, local_num_experts);
   (void)config;
 
+  ffi::CUDADeviceGuard device_guard(hidden_states.device().device_id);
   auto launcher = make_fp8_block_scale_staged_launcher(
       routing_logits, routing_bias, expert_indices, expert_weights, hidden_states,
       hidden_states_scale, gemm1_weights, gemm1_weights_scale, gemm2_weights, gemm2_weights_scale,
@@ -4037,6 +4060,11 @@ class Fp8PerTensorLauncher : public FusedMoeLauncher {
 
   void check_routing() const override {
     FusedMoeLauncher::check_routing_common();
+    if (args->mUseRoutingScalesOnInput) {
+      TVM_FFI_ICHECK(static_cast<RoutingMethodType>(routing_method_type) ==
+                     RoutingMethodType::Llama4)
+          << "use_routing_scales_on_input=true is only supported for Llama4 routing.";
+    }
     if (has_precomputed_routing()) {
       TVM_FFI_ICHECK_EQ(expert_indices.value().size(0), hidden_states.size(0))
           << "expert_indices and hidden_states must have same number of tokens.";
@@ -4358,6 +4386,11 @@ class Fp8PerChannelLauncher : public FusedMoeLauncher {
     FusedMoeLauncher::check_routing_common();
     TVM_FFI_ICHECK(routing_logits.has_value() || has_precomputed(expert_indices_))
         << "Either routing_logits or expert_indices must be provided.";
+    if (args->mUseRoutingScalesOnInput) {
+      TVM_FFI_ICHECK(static_cast<RoutingMethodType>(routing_method_type) ==
+                     RoutingMethodType::Llama4)
+          << "use_routing_scales_on_input=true is only supported for Llama4 routing.";
+    }
     if (args->mUseRoutingScalesOnInput && routing_logits.has_value()) {
       TVM_FFI_ICHECK_EQ(routing_logits.value().dtype(), dl_bfloat16)
           << "routing_logits must be bfloat16 when routing scales are applied on input.";
@@ -4704,7 +4737,9 @@ class Fp8BlockScaleLauncher : public FusedMoeLauncher {
                    RoutingMethodType::SigmoidRenorm ||
                static_cast<RoutingMethodType>(routing_method_type) == RoutingMethodType::Sigmoid ||
                static_cast<RoutingMethodType>(routing_method_type) ==
-                   RoutingMethodType::TopKSigmoid) {
+                   RoutingMethodType::TopKSigmoid ||
+               static_cast<RoutingMethodType>(routing_method_type) ==
+                   RoutingMethodType::LogitBiasSigmoid) {
       TVM_FFI_ICHECK(args->top_k <= 32 && args->top_k > 0)
           << "Current routing kernel (no groups) only supports top_k<=32 && top_k>0.";
     } else if (static_cast<RoutingMethodType>(routing_method_type) == RoutingMethodType::Llama4) {
@@ -6719,13 +6754,15 @@ Array<Optional<Tensor>> trtllm_fp4_block_scale_moe(
   auto mDtypeWeights = weight_scale_vec_size == 16 ? btg::Dtype::E2m1 : btg::Dtype::MxE2m1;
 
   if (routing_bias.has_value()) {
-    TVM_FFI_ICHECK(routing_bias.value().dtype() == dl_bfloat16 ||
-                   routing_bias.value().dtype() == dl_float32)
+    auto const& bias = routing_bias.value();
+    CHECK_CUDA(bias);
+    CHECK_CONTIGUOUS(bias);
+    CHECK_DEVICE(bias, hidden_states);
+    TVM_FFI_ICHECK(bias.dtype() == dl_bfloat16 || bias.dtype() == dl_float32)
         << "routing_bias must be bfloat16 or float.";
 
-    TVM_FFI_ICHECK_EQ(routing_bias.value().ndim(), 1) << "routing_bias must be 1D.";
-    TVM_FFI_ICHECK_EQ(routing_bias.value().size(0), num_experts)
-        << "routing_bias has incorrect shape.";
+    TVM_FFI_ICHECK_EQ(bias.ndim(), 1) << "routing_bias must be 1D.";
+    TVM_FFI_ICHECK_EQ(bias.size(0), num_experts) << "routing_bias has incorrect shape.";
   }
 
   if (routing_replay_out.has_value()) {
@@ -6969,20 +7006,24 @@ Array<Optional<Tensor>> trtllm_mxint4_block_scale_moe(
   TVM_FFI_ICHECK(weight_scale_vec_size == 32) << "unsupported weight_scale_vec_size.";
 
   if (routing_logits.has_value()) {
-    TVM_FFI_ICHECK(routing_logits.value().dtype() == dl_float32 ||
-                   routing_logits.value().dtype() == dl_bfloat16)
+    auto const& logits = routing_logits.value();
+    CHECK_CUDA(logits);
+    CHECK_CONTIGUOUS(logits);
+    CHECK_DEVICE(logits, hidden_states);
+    TVM_FFI_ICHECK(logits.dtype() == dl_float32 || logits.dtype() == dl_bfloat16)
         << "routing_logits must be float or bfloat16.";
-    TVM_FFI_ICHECK_EQ(routing_logits.value().ndim(), 2) << "routing_logits must be 2D.";
-    TVM_FFI_ICHECK_EQ(routing_logits.value().size(1), num_experts)
-        << "routing_logits has incorrect shape.";
+    TVM_FFI_ICHECK_EQ(logits.ndim(), 2) << "routing_logits must be 2D.";
+    TVM_FFI_ICHECK_EQ(logits.size(1), num_experts) << "routing_logits has incorrect shape.";
   }
   if (routing_bias.has_value()) {
-    TVM_FFI_ICHECK(routing_bias.value().dtype() == dl_bfloat16 ||
-                   routing_bias.value().dtype() == dl_float32)
+    auto const& bias = routing_bias.value();
+    CHECK_CUDA(bias);
+    CHECK_CONTIGUOUS(bias);
+    CHECK_DEVICE(bias, hidden_states);
+    TVM_FFI_ICHECK(bias.dtype() == dl_bfloat16 || bias.dtype() == dl_float32)
         << "routing_bias must be bfloat16 or float.";
-    TVM_FFI_ICHECK_EQ(routing_bias.value().ndim(), 1) << "routing_bias must be 1D.";
-    TVM_FFI_ICHECK_EQ(routing_bias.value().size(0), num_experts)
-        << "routing_bias has incorrect shape.";
+    TVM_FFI_ICHECK_EQ(bias.ndim(), 1) << "routing_bias must be 1D.";
+    TVM_FFI_ICHECK_EQ(bias.size(0), num_experts) << "routing_bias has incorrect shape.";
   }
 
   if (routing_replay_out.has_value()) {
@@ -7316,12 +7357,18 @@ Array<Tensor> trtllm_moe_allocate_canonical_routing(TensorView routing_logits, i
   int64_t const num_experts = routing_logits.size(1);
   TVM_FFI_ICHECK(top_k > 0 && top_k <= num_experts) << "top_k must be between one and num_experts.";
   TVM_FFI_ICHECK_GT(tile_tokens_dim, 0) << "tile_tokens_dim must be positive.";
+  int64_t const kInt32Max = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+  TVM_FFI_ICHECK(num_tokens >= 0 && num_tokens <= kInt32Max && num_experts <= kInt32Max &&
+                 top_k <= kInt32Max && tile_tokens_dim <= kInt32Max)
+      << "Canonical routing dimensions exceed INT32_MAX.";
   int32_t const max_num_padded_tokens =
       tensorrt_llm::kernels::trtllmgen_moe::Routing::getMaxPermutedPaddedCount(
-          num_tokens, top_k, num_experts, tile_tokens_dim);
+          static_cast<int32_t>(num_tokens), static_cast<int32_t>(top_k),
+          static_cast<int32_t>(num_experts), static_cast<int32_t>(tile_tokens_dim));
   int32_t const max_num_ctas =
       tensorrt_llm::kernels::trtllmgen_moe::Routing::getMaxNumCtasInBatchDim(
-          num_tokens, top_k, num_experts, tile_tokens_dim);
+          static_cast<int32_t>(num_tokens), static_cast<int32_t>(top_k),
+          static_cast<int32_t>(num_experts), static_cast<int32_t>(tile_tokens_dim));
   int64_t const histogram_size = std::max<int64_t>(num_experts * 2, 256 * 2);
   // Allocate the complete typed record once so later capture only mutates tensor contents.
   CanonicalRoutingBuffers buffers{
@@ -7331,7 +7378,7 @@ Array<Tensor> trtllm_moe_allocate_canonical_routing(TensorView routing_logits, i
       alloc_tensor({num_experts}, dl_int32, routing_logits.device()),
       alloc_tensor({1}, dl_int32, routing_logits.device()),
       alloc_tensor({num_tokens * top_k}, dl_int32, routing_logits.device()),
-      alloc_tensor({max_num_padded_tokens + 1}, dl_int32, routing_logits.device()),
+      alloc_tensor({int64_t{max_num_padded_tokens} + 1}, dl_int32, routing_logits.device()),
       alloc_tensor({histogram_size}, dl_int32, routing_logits.device()),
       alloc_tensor({max_num_ctas}, dl_int32, routing_logits.device()),
       alloc_tensor({max_num_ctas}, dl_int32, routing_logits.device()),
@@ -7347,14 +7394,74 @@ void trtllm_moe_canonicalize_routing(
     int64_t routing_method_type, bool use_routing_scales_on_input, bool use_deep_seek_fp8,
     bool norm_topk_prob, bool enable_pdl, int64_t tile_tokens_dim) {
   // Decode the public tensor array once and retain named fields through routing.
-  ffi::CUDADeviceGuard device_guard(routing_logits.device().device_id);
-  CanonicalRoutingBuffers const buffers = CanonicalRoutingBuffers::from_ffi(canonical);
+  CHECK_INPUT(routing_logits);
+  CHECK_CUDA(hidden_states);
+  CHECK_DEVICE(routing_logits, hidden_states);
+  TVM_FFI_ICHECK_EQ(routing_logits.ndim(), 2) << "routing_logits must be two-dimensional.";
+  TVM_FFI_ICHECK(routing_logits.dtype() == dl_bfloat16 || routing_logits.dtype() == dl_float32)
+      << "routing_logits must be bfloat16 or float32.";
   int64_t const num_tokens = routing_logits.size(0);
   int64_t const num_experts = routing_logits.size(1);
+  if (routing_bias.has_value()) {
+    CHECK_INPUT(routing_bias.value());
+    CHECK_DEVICE(routing_bias.value(), hidden_states);
+    TVM_FFI_ICHECK_EQ(routing_bias.value().ndim(), 1) << "routing_bias must be one-dimensional.";
+    TVM_FFI_ICHECK_EQ(routing_bias.value().size(0), num_experts)
+        << "routing_bias length must equal num_experts.";
+    TVM_FFI_ICHECK(routing_bias.value().dtype() == dl_bfloat16 ||
+                   routing_bias.value().dtype() == dl_float32)
+        << "routing_bias must be bfloat16 or float32.";
+  }
+  ffi::CUDADeviceGuard device_guard(routing_logits.device().device_id);
+  CanonicalRoutingBuffers const buffers = CanonicalRoutingBuffers::from_ffi(canonical);
   TVM_FFI_ICHECK_EQ(hidden_states.size(0), num_tokens)
       << "hidden_states and routing_logits must have the same token count.";
-  TVM_FFI_ICHECK(local_num_experts > 0 && local_expert_offset + local_num_experts <= num_experts)
+  TVM_FFI_ICHECK(top_k > 0 && top_k <= num_experts) << "top_k must be between one and num_experts.";
+  TVM_FFI_ICHECK_GT(tile_tokens_dim, 0) << "tile_tokens_dim must be positive.";
+  TVM_FFI_ICHECK(local_expert_offset >= 0 && local_num_experts > 0 &&
+                 local_num_experts <= num_experts &&
+                 local_expert_offset <= num_experts - local_num_experts)
       << "the local expert range must lie within routing_logits.";
+  int64_t const kInt32Max = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+  int64_t const n_group_val = n_group.value_or(0);
+  int64_t const topk_group_val = topk_group.value_or(0);
+  TVM_FFI_ICHECK(num_tokens >= 0 && num_tokens <= kInt32Max && num_experts <= kInt32Max &&
+                 top_k <= kInt32Max && tile_tokens_dim <= kInt32Max && n_group_val >= 0 &&
+                 n_group_val <= kInt32Max && topk_group_val >= 0 && topk_group_val <= kInt32Max)
+      << "Canonical routing dimensions exceed INT32_MAX.";
+  int64_t const max_num_padded_tokens =
+      tensorrt_llm::kernels::trtllmgen_moe::Routing::getMaxPermutedPaddedCount(
+          static_cast<int32_t>(num_tokens), static_cast<int32_t>(top_k),
+          static_cast<int32_t>(num_experts), static_cast<int32_t>(tile_tokens_dim));
+  int64_t const max_num_ctas =
+      tensorrt_llm::kernels::trtllmgen_moe::Routing::getMaxNumCtasInBatchDim(
+          static_cast<int32_t>(num_tokens), static_cast<int32_t>(top_k),
+          static_cast<int32_t>(num_experts), static_cast<int32_t>(tile_tokens_dim));
+  int64_t const histogram_size = std::max<int64_t>(num_experts * 2, 256 * 2);
+  auto check_buf = [&](Tensor const& buf, DLDataType expected_dtype, int64_t min_numel,
+                       char const* name) {
+    CHECK_INPUT(buf);
+    CHECK_DEVICE(buf, routing_logits);
+    TVM_FFI_ICHECK(buf.dtype() == expected_dtype)
+        << "Canonical routing buffer '" << name << "' has unexpected dtype.";
+    TVM_FFI_ICHECK_GE(buf.numel(), min_numel)
+        << "Canonical routing buffer '" << name << "' is smaller than required capacity ("
+        << buf.numel() << " < " << min_numel << ").";
+  };
+  int64_t const expanded_size = num_tokens * top_k;
+  check_buf(buffers.routing_replay_ids, dl_int16, expanded_size, "routing_replay_ids");
+  check_buf(buffers.expert_weights, dl_bfloat16, expanded_size, "expert_weights");
+  check_buf(buffers.packed_scratch, dl_int32, expanded_size, "packed_scratch");
+  check_buf(buffers.num_tokens_per_expert, dl_int32, num_experts, "num_tokens_per_expert");
+  check_buf(buffers.total_num_padded_tokens, dl_int32, 1, "total_num_padded_tokens");
+  check_buf(buffers.expanded_idx_to_permuted_idx, dl_int32, expanded_size,
+            "expanded_idx_to_permuted_idx");
+  check_buf(buffers.permuted_idx_to_token_idx, dl_int32, max_num_padded_tokens,
+            "permuted_idx_to_token_idx");
+  check_buf(buffers.expert_count_histogram, dl_int32, histogram_size, "expert_count_histogram");
+  check_buf(buffers.cta_idx_xy_to_batch_idx, dl_int32, max_num_ctas, "cta_idx_xy_to_batch_idx");
+  check_buf(buffers.cta_idx_xy_to_mn_limit, dl_int32, max_num_ctas, "cta_idx_xy_to_mn_limit");
+  check_buf(buffers.num_non_exiting_ctas, dl_int32, 1, "num_non_exiting_ctas");
 
   btg::Dtype dtype_elt;
   if (hidden_states.dtype() == dl_float16) {
@@ -7374,13 +7481,15 @@ void trtllm_moe_canonicalize_routing(
       routing_logits.dtype() == dl_float32 ? btg::Dtype::Fp32 : btg::Dtype::Bfloat16;
 
   // Run the production router into graph-stable storage, including its native int16 replay IDs.
-  RoutingRunner routing_runner(tile_tokens_dim);
+  RoutingRunner routing_runner(static_cast<int32_t>(tile_tokens_dim));
   cudaStream_t stream = get_stream(routing_logits.device());
   routing_runner.run(
       const_cast<void*>(routing_logits.data_ptr()),
       routing_bias.has_value() ? const_cast<void*>(routing_bias.value().data_ptr()) : nullptr,
-      num_tokens, num_experts, top_k, 0, n_group.value_or(0), topk_group.value_or(0),
-      local_expert_offset, local_num_experts, routed_scaling_factor.value_or(1.0),
+      static_cast<int32_t>(num_tokens), static_cast<int32_t>(num_experts),
+      static_cast<int32_t>(top_k), 0, static_cast<int32_t>(n_group_val),
+      static_cast<int32_t>(topk_group_val), static_cast<int32_t>(local_expert_offset),
+      static_cast<int32_t>(local_num_experts), routed_scaling_factor.value_or(1.0),
       static_cast<int*>(buffers.packed_scratch.data_ptr()),
       static_cast<int*>(buffers.expert_count_histogram.data_ptr()),
       static_cast<int*>(buffers.total_num_padded_tokens.data_ptr()),
@@ -7413,20 +7522,28 @@ Array<Tensor> trtllm_moe_allocate_routing_metadata_multi_tile(
                                               : dl_bfloat16;
 
   // Allocate one typed record per tile while preserving borrowed unpacked routing weights.
+  int64_t const kInt32Max = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+  TVM_FFI_ICHECK(num_tokens >= 0 && num_tokens <= kInt32Max && num_experts <= kInt32Max &&
+                 top_k <= kInt32Max)
+      << "Multi-tile routing dimensions exceed INT32_MAX.";
   std::vector<RoutingMetadataBuffers> routing_metadata;
   routing_metadata.reserve(tile_tokens_dims.size());
   for (int64_t tile_tokens_dim : tile_tokens_dims) {
+    TVM_FFI_ICHECK(tile_tokens_dim > 0 && tile_tokens_dim <= kInt32Max)
+        << "tile_tokens_dim must be in (0, INT32_MAX].";
     int32_t const max_num_padded_tokens =
         tensorrt_llm::kernels::trtllmgen_moe::Routing::getMaxPermutedPaddedCount(
-            num_tokens, top_k, num_experts, tile_tokens_dim);
+            static_cast<int32_t>(num_tokens), static_cast<int32_t>(top_k),
+            static_cast<int32_t>(num_experts), static_cast<int32_t>(tile_tokens_dim));
     int32_t const max_num_ctas =
         tensorrt_llm::kernels::trtllmgen_moe::Routing::getMaxNumCtasInBatchDim(
-            num_tokens, top_k, num_experts, tile_tokens_dim);
+            static_cast<int32_t>(num_tokens), static_cast<int32_t>(top_k),
+            static_cast<int32_t>(num_experts), static_cast<int32_t>(tile_tokens_dim));
 
     RoutingMetadataBuffers metadata{
         alloc_tensor({1}, dl_int32, topk_ids.device()),
         alloc_tensor({num_tokens * top_k}, dl_int32, topk_ids.device()),
-        alloc_tensor({max_num_padded_tokens + 1}, dl_int32, topk_ids.device()),
+        alloc_tensor({int64_t{max_num_padded_tokens} + 1}, dl_int32, topk_ids.device()),
         input_mode == RoutingInputMode::UnpackedPrecomputed
             ? topk_weights.value()
             : alloc_tensor({num_tokens, top_k}, dl_bfloat16, topk_ids.device()),

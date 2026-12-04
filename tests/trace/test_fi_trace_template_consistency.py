@@ -1765,6 +1765,7 @@ _E2E_SKIP = {
     "moe_fp8_block_scale_llama4_routing",
     "moe_fp8_block_scale_renormalize_naive_routing",
     "moe_fp8_block_scale_topk_routing",
+    "moe_fp8_block_scale_logit_bias_sigmoid_routing",
     # MoE fp4: same reason — covered by test_fi_trace_complete_moe_fp4_routing.
     "moe_fp4_block_scale_ds_routing",
     "moe_fp4_block_scale_default_routing",
@@ -1772,6 +1773,7 @@ _E2E_SKIP = {
     "moe_fp4_block_scale_llama4_routing",
     "moe_fp4_block_scale_renormalize_naive_routing",
     "moe_fp4_block_scale_topk_routing",
+    "moe_fp4_block_scale_logit_bias_sigmoid_routing",
     # Packed dimensions and the capacity-sized in-place output contract are
     # covered by the targeted AlphaMoE trace test below.
     "alphamoe_nvfp4_aligned_moe",
@@ -1961,8 +1963,25 @@ def test_fi_trace_cudnn_batch_decode_multi_token_rows_have_their_own_axis():
         (4, 4, {}, "moe_fp8_block_scale_renormalize_naive_routing"),
         # routing_method_type 5 — TopK (uniform weights, no score normalisation)
         (5, 4, {}, "moe_fp8_block_scale_topk_routing"),
+        # routing_method_type 10 — LogitBiasSigmoid (logit + bias -> unbiased sigmoid)
+        (10, 4, {}, "moe_fp8_block_scale_logit_bias_sigmoid_routing"),
+        (
+            10,
+            4,
+            {"norm_topk_prob": False},
+            "moe_fp8_block_scale_logit_bias_sigmoid_routing",
+        ),
     ],
-    ids=["default", "renormalize", "ds", "llama4", "renormalize_naive", "topk"],
+    ids=[
+        "default",
+        "renormalize",
+        "ds",
+        "llama4",
+        "renormalize_naive",
+        "topk",
+        "logit_bias_sigmoid",
+        "logit_bias_sigmoid_unnorm",
+    ],
 )
 def test_fi_trace_complete_moe_routing(
     routing_method_type, top_k, extra_kwargs, expected_name_prefix
@@ -2006,6 +2025,13 @@ def test_fi_trace_complete_moe_routing(
         (3, 1, {}, "moe_fp4_block_scale_llama4_routing"),
         (4, 4, {}, "moe_fp4_block_scale_renormalize_naive_routing"),
         (5, 4, {}, "moe_fp4_block_scale_topk_routing"),
+        (10, 4, {}, "moe_fp4_block_scale_logit_bias_sigmoid_routing"),
+        (
+            10,
+            4,
+            {"norm_topk_prob": False},
+            "moe_fp4_block_scale_logit_bias_sigmoid_routing",
+        ),
         (1, 4, {"activation_type": 10}, "moe_fp4_block_scale_renormalize_routing"),
     ],
     ids=[
@@ -2015,6 +2041,8 @@ def test_fi_trace_complete_moe_routing(
         "llama4",
         "renormalize_naive",
         "topk",
+        "logit_bias_sigmoid",
+        "logit_bias_sigmoid_unnorm",
         "situ",
     ],
 )

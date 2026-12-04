@@ -21,6 +21,7 @@
 #include <flashinfer/exception.h>
 #include <flashinfer/logging.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cub/cub.cuh>
@@ -96,9 +97,8 @@ inline CoopLaunchSMCounts getCoopLaunchSMCounts(int smCount) {
 }
 
 inline void logCoopLaunchSMCounts(CoopLaunchSMCounts const& counts) {
-  static bool logged = false;
-  if (!logged) {
-    logged = true;
+  static std::atomic<bool> logged{false};
+  if (!logged.exchange(true, std::memory_order_relaxed)) {
     FLASHINFER_LOG_INFO(
         "TRT-LLM fused MoE cooperative launch SM allocation: {} SMs used for MoE, {} SMs "
         "reserved for overlapping kernels (total SMs: {})",
@@ -126,6 +126,22 @@ __forceinline__ __device__ float loadScalar(void const* ptr, int idx,
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static __device__ inline float sigmoid_accurate(float x) { return 0.5f * tanhf(0.5f * x) + 0.5f; }
+
+// Negative-tail-accurate FP32 sigmoid matching torch.sigmoid(x).
+// Avoids catastrophic cancellation of 0.5f * tanhf(0.5f * x) + 0.5f on negative logits
+// (e.g. x <= -20 where tanhf(0.5f * x) rounds to -1.0f and flushes sigmoid to 0.0f).
+static __device__ inline float sigmoid_exact_tail(float x) {
+  float const e = expf(-fabsf(x));
+  return x >= 0.f ? __fdiv_rn(1.f, 1.f + e) : __fdiv_rn(e, 1.f + e);
+}
+
+// IEEE-754 round-to-nearest-even FP32 addition that preserves subnormals even under
+// -use_fast_math (which otherwise emits add.ftz.f32 and flushes subnormal biases to zero).
+static __device__ __forceinline__ float add_rn_no_ftz(float a, float b) {
+  float out;
+  asm("add.rn.f32 %0, %1, %2;" : "=f"(out) : "f"(a), "f"(b));
+  return out;
+}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 

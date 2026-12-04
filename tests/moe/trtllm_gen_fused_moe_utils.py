@@ -2490,11 +2490,14 @@ class moe_args_dequant:
         self.gemm1_clamp_limit = gemm1_clamp_limit
 
 
-def routing_reference(expertLogits, topK, padding, num_fused_shared_experts=0):
-    """Reference routing implementation for permutation calculation."""
-    originalDevice = expertLogits.device
-    expertLogits = expertLogits.cpu()
-    numTokens, numExperts = expertLogits.shape
+def routing_reference_from_selection(
+    topKIndices, topKLogits, numExperts, padding, num_fused_shared_experts=0
+):
+    """Build routing permutation metadata directly from selected IDs and weights."""
+    originalDevice = topKLogits.device
+    topKIndices = topKIndices.cpu().to(torch.int64)
+    topKLogits = topKLogits.cpu()
+    numTokens, topK = topKIndices.shape
     assert topK <= numExperts
 
     numTotalExperts = numExperts + num_fused_shared_experts
@@ -2508,7 +2511,6 @@ def routing_reference(expertLogits, topK, padding, num_fused_shared_experts=0):
         numTokens * totalExpertsPerToken, dtype=torch.int64
     )
 
-    topKLogits, topKIndices = torch.topk(expertLogits, topK, dim=1)
     if num_fused_shared_experts > 0:
         sharedLogits = torch.ones(
             numTokens, num_fused_shared_experts, dtype=topKLogits.dtype
@@ -2575,6 +2577,21 @@ def routing_reference(expertLogits, topK, padding, num_fused_shared_experts=0):
         "permutedIdxToTokenIdx": permutedIdxToTokenIdx.to(originalDevice),
         "topKIndices": topKIndices.to(originalDevice),
     }
+
+
+def routing_reference(expertLogits, topK, padding, num_fused_shared_experts=0):
+    """Reference routing implementation for permutation calculation."""
+    originalDevice = expertLogits.device
+    expertLogitsCpu = expertLogits.cpu()
+    _, numExperts = expertLogitsCpu.shape
+    topKLogits, topKIndices = torch.topk(expertLogitsCpu, topK, dim=1)
+    return routing_reference_from_selection(
+        topKIndices.to(originalDevice),
+        topKLogits.to(originalDevice),
+        numExperts,
+        padding,
+        num_fused_shared_experts=num_fused_shared_experts,
+    )
 
 
 def noaux_tc_ref(logits, bias, n_group, topk_group, top_k, routed_scaling_factor):
@@ -2774,6 +2791,44 @@ def routing_reference_minimax2(
         for j in range(topk_idx.shape[1]):
             scores[i, topk_idx[i, j]] = raw_weights[i, j]
     permute_info = routing_reference(scores, top_k, padding)
+    return permute_info, scores
+
+
+def routing_reference_logit_bias_sigmoid(
+    expert_logits,
+    routing_bias,
+    top_k,
+    num_experts,
+    padding,
+    routed_scaling_factor,
+    norm_topk_prob=True,
+):
+    """Logit + Bias -> TopK -> Sigmoid(unbiased logit) -> optional ScaledSumNormalize.
+
+    Selection ranks ``logits.float() + bias.float()`` in logit space, while output
+    weights use the un-biased ``sigmoid(logits.float())``:
+    - ``norm_topk_prob=True``: ``sigmoid(logit) / (sum + 1e-20) * routed_scaling_factor``
+    - ``norm_topk_prob=False``: ``sigmoid(logit) * routed_scaling_factor``
+    """
+    logits_f = expert_logits.float()
+    selection_scores = (
+        logits_f + routing_bias.float() if routing_bias is not None else logits_f
+    )
+    _, topk_idx = torch.topk(selection_scores, k=top_k, dim=-1)
+
+    # Weights use un-biased sigmoid of the raw logits
+    raw_weights = torch.sigmoid(torch.gather(logits_f, -1, topk_idx))
+    if norm_topk_prob:
+        raw_weights = raw_weights / (raw_weights.sum(dim=-1, keepdim=True) + 1e-20)
+    if routed_scaling_factor is not None:
+        raw_weights = raw_weights * routed_scaling_factor
+    raw_weights = raw_weights.to(torch.bfloat16)
+
+    scores = torch.zeros_like(logits_f, dtype=torch.bfloat16)
+    scores.scatter_(-1, topk_idx, raw_weights)
+    permute_info = routing_reference_from_selection(
+        topk_idx, raw_weights, num_experts, padding
+    )
     return permute_info, scores
 
 
@@ -4012,6 +4067,16 @@ def run_moe_test(
     elif routing_method_type == RoutingMethodType.MiniMax2:
         permute_info, scores = routing_reference_minimax2(
             expert_logits, routing_bias, top_k, num_experts, padding, routed_scaling
+        )
+    elif routing_method_type == RoutingMethodType.LogitBiasSigmoid:
+        permute_info, scores = routing_reference_logit_bias_sigmoid(
+            expert_logits,
+            routing_bias,
+            top_k,
+            num_experts,
+            padding,
+            routed_scaling,
+            norm_topk_prob=norm_topk_prob,
         )
     elif routing_method_type == RoutingMethodType.Sigmoid:
         permute_info, scores = routing_reference_sigmoid_renorm(

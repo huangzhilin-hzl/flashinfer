@@ -118,7 +118,10 @@ class RoutingConfig:
     topk_group : int or None
         Number of groups selected in DeepSeekV3.
     routed_scaling_factor : float or None
-        Fixed routing weight scaling (DeepSeekV3).
+        Fixed routing weight scaling (DeepSeekV3/MiniMax2/LogitBiasSigmoid).
+    norm_topk_prob : bool
+        Whether to normalize the selected top-K probabilities by their sum
+        (consulted for ``SigmoidRenorm`` and ``LogitBiasSigmoid``; default ``True``).
     """
 
     num_experts: int
@@ -134,6 +137,7 @@ class RoutingConfig:
     # correct. The fields above keep their current binding, so adding this
     # changes nothing for existing callers.
     _: KW_ONLY
+    norm_topk_prob: bool = True
 
     def __repr__(self) -> str:
         parts = [f"num_experts={self.num_experts!r}", f"top_k={self.top_k!r}"]
@@ -145,6 +149,8 @@ class RoutingConfig:
             parts.append(f"topk_group={self.topk_group!r}")
         if self.routed_scaling_factor is not None:
             parts.append(f"routed_scaling_factor={self.routed_scaling_factor!r}")
+        if not self.norm_topk_prob:
+            parts.append(f"norm_topk_prob={self.norm_topk_prob!r}")
         return f"RoutingConfig({', '.join(parts)})"
 
 
@@ -3818,7 +3824,7 @@ class BatchInvariantBf16Config:
     ``RenormalizeNaive``, ``Sigmoid``, ``SigmoidRenorm``, ``TopK``, ``Llama4`` (``top_k = 1``), ``TopKSigmoid`` and
     ``DeepSeekV3`` with or without expert groups), the pre-routed modes take the caller's ids and weights under any
     ``RoutingConfig``: a routing term the from-logits mode has no class for (the group shape rule, ``Llama4`` with
-    ``top_k > 1``, ``MiniMax2``) is refused at a from-logits call, never at construction. A ``-inf`` logit (a framework's expert mask) is not an exact mask: the class's declared ``exp`` clamps
+    ``top_k > 1``, ``MiniMax2``, ``LogitBiasSigmoid``) is refused at a from-logits call, never at construction. A ``-inf`` logit (a framework's expert mask) is not an exact mask: the class's declared ``exp`` clamps
     its argument below, so a masked expert keeps a positive score of the smallest magnitudes; while ``top_k`` unmasked
     experts exist it is never selected and the weights are exactly those of the row without it, otherwise masked experts
     fill the remaining slots (in index order; by their bias for the biased methods) with such weights, and a fully masked

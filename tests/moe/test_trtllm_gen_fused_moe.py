@@ -2540,6 +2540,38 @@ def test_topk_sigmoid_weights_are_unnormalized(num_tokens):
             },
             id="MiniMax2_256e",
         ),
+        pytest.param(
+            {
+                "num_experts": 128,
+                "top_k": 8,
+                "padding": 8,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": 2.5,
+                "has_routing_bias": True,
+                "routing_method_type": RoutingMethodType.LogitBiasSigmoid,
+                "compatible_moe_impls": [FP8BlockScaleMoe],
+                "compatible_intermediate_size": [512],
+                "enable_autotune": False,
+            },
+            id="LogitBiasSigmoid_128e",
+        ),
+        pytest.param(
+            {
+                "num_experts": 256,
+                "top_k": 6,
+                "padding": 8,
+                "n_groups": None,
+                "top_k_groups": None,
+                "routed_scaling": 2.5,
+                "has_routing_bias": True,
+                "routing_method_type": RoutingMethodType.LogitBiasSigmoid,
+                "compatible_moe_impls": [FP8BlockScaleMoe],
+                "compatible_intermediate_size": [512],
+                "enable_autotune": False,
+            },
+            id="LogitBiasSigmoid_256e",
+        ),
     ],
 )
 @pytest.mark.parametrize(
@@ -2594,6 +2626,236 @@ def test_routing_dtype_flexibility(
         routing_logits_dtype=routing_logits_dtype,
         routing_bias_dtype=routing_bias_dtype,
     )
+
+
+@pytest.mark.parametrize(
+    "moe_impl,weight_processing",
+    [
+        pytest.param(
+            FP8BlockScaleMoe(fp8_quantization_type=QuantMode.FP8_BLOCK_SCALE_DEEPSEEK),
+            {
+                "use_shuffled_weight": False,
+                "layout": WeightLayout.MajorK,
+                "compatible_moe_impls": [FP8BlockScaleMoe],
+            },
+            id="FP8_Block_DeepSeek",
+        ),
+        pytest.param(
+            FP8PerTensorMoe(),
+            {
+                "use_shuffled_weight": True,
+                "layout": WeightLayout.MajorK,
+                "compatible_moe_impls": [FP8PerTensorMoe],
+            },
+            id="FP8_PerTensor",
+        ),
+        pytest.param(
+            FP4Moe(quant_mode=QuantMode.FP4_NVFP4_NVFP4),
+            {
+                "use_shuffled_weight": True,
+                "layout": WeightLayout.MajorK,
+                "compatible_moe_impls": [FP4Moe],
+            },
+            id="NvFP4xNvFP4",
+        ),
+        pytest.param(
+            BF16Moe(),
+            {
+                "use_shuffled_weight": True,
+                "layout": WeightLayout.BlockMajorK,
+                "compatible_moe_impls": [BF16Moe],
+            },
+            id="BF16xBF16",
+        ),
+    ],
+)
+@pytest.mark.parametrize("norm_topk_prob", [True, False])
+def test_logit_bias_sigmoid_fused_moe_smoke(
+    moe_impl, weight_processing, norm_topk_prob, cache_permute_indices
+):
+    """End-to-end fused MoE smoke test for LogitBiasSigmoid with norm_topk_prob=True/False."""
+    routing_config = {
+        "num_experts": 128,
+        "top_k": 8,
+        "padding": 8,
+        "n_groups": None,
+        "top_k_groups": None,
+        "routed_scaling": 2.5,
+        "has_routing_bias": True,
+        "routing_method_type": RoutingMethodType.LogitBiasSigmoid,
+        "compatible_moe_impls": [FP8BlockScaleMoe, FP8PerTensorMoe, FP4Moe, BF16Moe],
+        "compatible_intermediate_size": [1024],
+        "enable_autotune": False,
+    }
+    run_moe_test(
+        num_tokens=8,
+        hidden_size=1024,
+        intermediate_size=1024,
+        moe_impl=moe_impl,
+        routing_config=routing_config,
+        weight_processing=weight_processing,
+        activation_type=ActivationType.Swiglu,
+        cache_permute_indices=cache_permute_indices,
+        norm_topk_prob=norm_topk_prob,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "strided_bias_bf16",
+        "grouped_routing_bf16",
+        "fp8_per_tensor_input_scale",
+        "negative_shared_experts",
+    ],
+)
+def test_logit_bias_sigmoid_fused_validation_regressions(case):
+    """Verify native fused MoE wrappers enforce Llama4-only input scaling,
+    routing tensor contiguity, ungrouped routing, and non-negative shared experts."""
+    from flashinfer.fused_moe import trtllm_fp8_per_tensor_scale_moe
+
+    compute_capability = get_compute_capability(torch.device("cuda"))
+    if compute_capability[0] != 10:
+        pytest.skip("TRT-LLM fused MoE native launchers require SM100+")
+
+    device = torch.device("cuda")
+    num_tokens, num_experts, top_k = 4, 16, 4
+    hidden_size, intermediate_size = 256, 256
+    routing_logits = torch.randn(
+        (num_tokens, num_experts), dtype=torch.bfloat16, device=device
+    )
+    bias_base = torch.randn((num_experts * 2,), dtype=torch.bfloat16, device=device)
+    bias_contig = bias_base[:num_experts].contiguous()
+    bias_strided = bias_base[::2]
+    assert not bias_strided.is_contiguous()
+
+    if case in ("strided_bias_bf16", "grouped_routing_bf16"):
+        hidden_bf16 = torch.randn(
+            (num_tokens, hidden_size), dtype=torch.bfloat16, device=device
+        )
+        # Monolithic BF16 MoE requires 4-D BlockMajorK weights (block_k=64 for BF16).
+        gemm1_bf16 = torch.randn(
+            (num_experts, hidden_size // 64, 2 * intermediate_size, 64),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        gemm2_bf16 = torch.randn(
+            (num_experts, intermediate_size // 64, hidden_size, 64),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        if case == "strided_bias_bf16":
+            with pytest.raises((RuntimeError, ValueError), match="contiguous"):
+                trtllm_bf16_moe(
+                    routing_logits=routing_logits,
+                    routing_bias=bias_strided,
+                    hidden_states=hidden_bf16,
+                    gemm1_weights=gemm1_bf16,
+                    gemm2_weights=gemm2_bf16,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    n_group=None,
+                    topk_group=None,
+                    intermediate_size=intermediate_size,
+                    local_expert_offset=0,
+                    local_num_experts=num_experts,
+                    routed_scaling_factor=1.0,
+                    routing_method_type=RoutingMethodType.LogitBiasSigmoid.value,
+                    weight_layout=WeightLayout.BlockMajorK,
+                )
+        else:
+            with pytest.raises(
+                (RuntimeError, ValueError), match=r"n_group <= 1|no groups"
+            ):
+                trtllm_bf16_moe(
+                    routing_logits=routing_logits,
+                    routing_bias=bias_contig,
+                    hidden_states=hidden_bf16,
+                    gemm1_weights=gemm1_bf16,
+                    gemm2_weights=gemm2_bf16,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                    n_group=2,
+                    topk_group=1,
+                    intermediate_size=intermediate_size,
+                    local_expert_offset=0,
+                    local_num_experts=num_experts,
+                    routed_scaling_factor=1.0,
+                    routing_method_type=RoutingMethodType.LogitBiasSigmoid.value,
+                    weight_layout=WeightLayout.BlockMajorK,
+                )
+        return
+
+    hidden_fp8 = torch.zeros(
+        (num_tokens, hidden_size), dtype=torch.float8_e4m3fn, device=device
+    )
+    gemm1_fp8 = torch.zeros(
+        (num_experts, 2 * intermediate_size, hidden_size),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    gemm2_fp8 = torch.zeros(
+        (num_experts, hidden_size, intermediate_size),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    if case == "fp8_per_tensor_input_scale":
+        ones_e = torch.ones((num_experts,), dtype=torch.float32, device=device)
+        with pytest.raises((RuntimeError, ValueError), match="Llama4"):
+            trtllm_fp8_per_tensor_scale_moe(
+                routing_logits=routing_logits,
+                routing_bias=bias_contig,
+                hidden_states=hidden_fp8,
+                gemm1_weights=gemm1_fp8,
+                output1_scales_scalar=ones_e,
+                output1_scales_gate_scalar=ones_e,
+                gemm2_weights=gemm2_fp8,
+                output2_scales_scalar=ones_e,
+                num_experts=num_experts,
+                top_k=top_k,
+                n_group=None,
+                topk_group=None,
+                intermediate_size=intermediate_size,
+                local_expert_offset=0,
+                local_num_experts=num_experts,
+                routed_scaling_factor=1.0,
+                use_routing_scales_on_input=True,
+                routing_method_type=RoutingMethodType.LogitBiasSigmoid.value,
+            )
+    else:
+        with pytest.raises(ValueError, match="num_fused_shared_experts"):
+            trtllm_fp8_block_scale_moe(
+                routing_logits=routing_logits,
+                routing_bias=bias_contig,
+                hidden_states=hidden_fp8,
+                hidden_states_scale=torch.ones(
+                    (hidden_size // 128, num_tokens),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                gemm1_weights=gemm1_fp8,
+                gemm1_weights_scale=torch.ones(
+                    (num_experts, (2 * intermediate_size) // 128, hidden_size // 128),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                gemm2_weights=gemm2_fp8,
+                gemm2_weights_scale=torch.ones(
+                    (num_experts, hidden_size // 128, intermediate_size // 128),
+                    dtype=torch.float32,
+                    device=device,
+                ),
+                num_experts=num_experts,
+                top_k=top_k,
+                n_group=None,
+                topk_group=None,
+                intermediate_size=intermediate_size,
+                local_expert_offset=0,
+                local_num_experts=num_experts,
+                routed_scaling_factor=1.0,
+                routing_method_type=RoutingMethodType.LogitBiasSigmoid.value,
+                num_fused_shared_experts=-1,
+            )
 
 
 def test_bf16_moe_swiglu_oa_activation_param_validation():

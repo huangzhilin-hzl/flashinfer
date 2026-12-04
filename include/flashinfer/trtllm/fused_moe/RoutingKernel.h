@@ -375,6 +375,7 @@ enum class RoutingPreprocessType {
   Softmax,      // Apply softmax on all expert scores before topK
   Sigmoid,      // Apply sigmoid(score) for topK selection (no bias)
   SigmoidBias,  // Apply sigmoid(score) + bias for topK selection (DeepSeek-style)
+  LogitBias,    // Apply score + bias in logit space for topK selection
 };
 
 enum class RoutingPostprocessType {
@@ -400,14 +401,14 @@ struct Data : public DataBase {
   RoutingPostprocessType mPostprocessType{RoutingPostprocessType::Softmax};
   bool mNormTopkProb{true};  // Default value is true for Qwen3 model
 
-  // Optional: per-expert routing bias (used by SigmoidBias preprocess).
+  // Optional: per-expert routing bias (used by SigmoidBias and LogitBias preprocess).
   void const* mPtrRoutingBias{nullptr};
   // Dtype of the routing bias buffer (Bfloat16 or Fp32). Used to read mPtrRoutingBias correctly.
   tg::Dtype mDtypeBias{tg::Dtype::Bfloat16};
   // Optional: scaling factor applied to final scores (used by ScaledSumNormalize postprocess).
   float mRouteScale{1.0f};
   // Optional: epsilon added to the sum before division to prevent division by zero.
-  // DeepSeek and MiniMax2 runners use 1e-20f.
+  // DeepSeek, MiniMax2, and LogitBiasSigmoid runners use 1e-20f.
   float mSumEpsilon{0.0f};
 };
 

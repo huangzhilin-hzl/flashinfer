@@ -457,9 +457,10 @@ __global__ void __launch_bounds__(KernelParams::MaxNumExperts)
 #endif
 
   // in this case, each warp represents a token, and we use a grid-stride loop
-  // over all warps/tokens
-  for (int tokenIdx = globalWarpIdx; tokenIdx < params.mNumTokens; tokenIdx += globalWarpStride) {
-    auto scoreOffset = tokenIdx * params.mNumExperts;
+  // over all warps/tokens (64-bit induction prevents signed overflow on row offsets).
+  for (int64_t tokenIdx = globalWarpIdx; tokenIdx < params.mNumTokens;
+       tokenIdx += globalWarpStride) {
+    int64_t const scoreOffset = tokenIdx * int64_t{params.mNumExperts};
     int32_t warpMaxExpertIdx[MaxNumTopExperts];
     InputT warpMaxScore[MaxNumTopExperts];
 

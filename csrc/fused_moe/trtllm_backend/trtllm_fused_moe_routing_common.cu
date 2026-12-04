@@ -83,7 +83,7 @@ void runPostTopKPipeline(DataType const& data, void* stream) {
       std::min(1024u, static_cast<uint32_t>(routingCustom::getMaxNumExperts(data.mNumExperts)));
 
   // Determine which path to use based on token count
-  static int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
+  int const smMajor = tensorrt_llm::common::getSMVersion() / 10;
   bool const useStaticBlock = data.mNumTokens <= routingCustom::BlockKernelMaxNumTokens;
   // Use the dispatched tier size (not raw mNumExperts).
   // Example: 512 experts with topK=22 skips Tier<512,8> and lands on
@@ -161,15 +161,16 @@ void runPostTopKPipeline(DataType const& data, void* stream) {
 
     if (canUseCoop) {
       // Number of blocks we can use in the cooperative kernel
-      static int const smCount = tensorrt_llm::common::getMultiProcessorCount();
+      int const smCount = tensorrt_llm::common::getMultiProcessorCount();
       coopLaunchSMCounts = getCoopLaunchSMCounts(smCount);
       numBlocksCoop = coopLaunchSMCounts.moeSms;
       // Maximum number of tokens supported by the kernel using a cooperative launch.
       // The number of blocks must be:
       //   >= ⌈(numTokens * topK) / (MaxExpandedIdxPerThread * NumThreads)⌉
       // MaxExpandedIdxPerThread = 64 (from coop kernel)
-      int const maxTokensCoop = (numBlocksCoop * numThreadsHist * 64) / data.mTopK;
-      useCoop = (data.mNumTokens <= maxTokensCoop);
+      int64_t const maxTokensCoop =
+          (int64_t{numBlocksCoop} * int64_t{numThreadsHist} * 64) / data.mTopK;
+      useCoop = (int64_t{data.mNumTokens} <= maxTokensCoop);
     }
 
     if (useCoop) {
@@ -186,16 +187,17 @@ void runPostTopKPipeline(DataType const& data, void* stream) {
       // Step 1: Reset expert counts
       routingCustom::launchInitExpertCounts(customData, numThreadsHist, stream);
 
-      // Step 2-3: Histogram + Offsets
-      int32_t const expandedIdxSize = data.mNumTokens * data.mTopK;
-      int32_t const histogramEltsPerBlock = 8 * numThreadsHist;
-      int32_t const offsetEltsPerBlock = routing::NumEltsPerOffsetTilePerThread * numThreadsHist;
-      int32_t const maxNumBlocks = 1024;
+      // Step 2-3: Histogram + Offsets (64-bit ceil-div prevents signed overflow)
+      int64_t const expandedIdxSize = int64_t{data.mNumTokens} * int64_t{data.mTopK};
+      int64_t const histogramEltsPerBlock = 8 * int64_t{numThreadsHist};
+      int64_t const offsetEltsPerBlock =
+          int64_t{routing::NumEltsPerOffsetTilePerThread} * int64_t{numThreadsHist};
+      int64_t const maxNumBlocks = 1024;
 
-      int const numBlocksHistogram = std::min(
-          (expandedIdxSize + histogramEltsPerBlock - 1) / histogramEltsPerBlock, maxNumBlocks);
-      int const numBlocksOffsets =
-          std::min((expandedIdxSize + offsetEltsPerBlock - 1) / offsetEltsPerBlock, maxNumBlocks);
+      int const numBlocksHistogram = static_cast<int>(std::min(
+          (expandedIdxSize + histogramEltsPerBlock - 1) / histogramEltsPerBlock, maxNumBlocks));
+      int const numBlocksOffsets = static_cast<int>(
+          std::min((expandedIdxSize + offsetEltsPerBlock - 1) / offsetEltsPerBlock, maxNumBlocks));
 
       routingCustom::launchHistogramKernel(customData, numBlocksHistogram, numThreadsHist, stream);
       routingCustom::launchOffsetsKernel(customData, numBlocksOffsets, numThreadsHist, stream);

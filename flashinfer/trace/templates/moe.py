@@ -707,6 +707,118 @@ def _trtllm_fp8_block_scale_moe_topk_routing_reference(
     )
 
 
+@torch.no_grad()
+def _logit_bias_sigmoid_routing_weights(
+    routing_logits,
+    routing_bias,
+    top_k,
+    scale,
+    norm_topk_prob=True,
+):
+    """Logit-space bias selection with unbiased sigmoid weights."""
+    logits = routing_logits.to(torch.float32)
+    scores = (
+        logits + routing_bias.to(torch.float32).reshape(-1)
+        if routing_bias is not None
+        else logits
+    )
+    # Stable descending sort breaks exact ties in favor of smaller expert IDs,
+    # matching RoutingKernelTopK.cuh.
+    topk_idx = torch.sort(scores, dim=1, descending=True, stable=True).indices[
+        :, : int(top_k)
+    ]
+    weights = torch.sigmoid(logits.gather(1, topk_idx))
+    if True if norm_topk_prob is None else bool(norm_topk_prob):
+        weights = weights / (weights.sum(dim=1, keepdim=True) + 1e-20)
+    scale_f = 1.0 if scale is None else float(scale)
+    weights = (weights * scale_f).to(torch.bfloat16).to(torch.float32)
+    return weights, topk_idx
+
+
+def _unnormalized_topk_prob_axis_value(kwargs: dict) -> int | None:
+    """Return 0 when norm_topk_prob=False, else None (omitted to preserve default names)."""
+    val = kwargs.get("norm_topk_prob", True)
+    return 0 if val is False else None
+
+
+def _norm_topk_prob_axis() -> Const:
+    return Const(
+        description=(
+            "0 when top-k probability normalization is disabled (norm_topk_prob=False); "
+            "absent when normalized (default True)."
+        ),
+        abbrev="norm",
+        extract=_unnormalized_topk_prob_axis_value,
+    )
+
+
+def _logit_bias_routing_method_axis_value(kwargs: dict) -> int | None:
+    """Return 10 for LogitBiasSigmoid, else None (omitted to preserve existing names)."""
+    val = kwargs.get("routing_method_type")
+    return 10 if val is not None and int(val) == 10 else None
+
+
+def _logit_bias_routing_method_axis() -> Const:
+    return Const(
+        description=(
+            "10 when routing_method_type is LogitBiasSigmoid; absent for legacy methods."
+        ),
+        abbrev="rm",
+        extract=_logit_bias_routing_method_axis_value,
+    )
+
+
+@torch.no_grad()
+def _trtllm_fp8_block_scale_moe_logit_bias_sigmoid_routing_reference(
+    routing_logits,
+    routing_bias,
+    hidden_states,
+    hidden_states_scale,
+    gemm1_weights,
+    gemm1_weights_scale,
+    gemm2_weights,
+    gemm2_weights_scale,
+    top_k,
+    local_expert_offset,
+    routed_scaling_factor,
+    *,
+    norm_topk_prob=True,
+    gemm1_alpha=None,
+    gemm1_beta=None,
+    gemm1_clamp_limit=None,
+    activation_type=3,
+    fp8_quantization_type=1,
+    **_unused,
+):
+    """FP8 block-scale MoE with LogitBiasSigmoid routing."""
+    E_global = routing_logits.shape[1]
+    weights, topk_idx = _logit_bias_sigmoid_routing_weights(
+        routing_logits,
+        routing_bias,
+        top_k,
+        routed_scaling_factor,
+        norm_topk_prob=norm_topk_prob,
+    )
+    return _fp8_moe_run_experts(
+        hidden_states,
+        hidden_states_scale,
+        gemm1_weights,
+        gemm1_weights_scale,
+        gemm2_weights,
+        gemm2_weights_scale,
+        weights,
+        topk_idx,
+        local_expert_offset,
+        E_global,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_beta=gemm1_beta,
+        gemm1_clamp_limit=gemm1_clamp_limit,
+        activation_type=activation_type,
+        fp8_quantization_type=fp8_quantization_type,
+        use_shuffled_weight=_unused.get("use_shuffled_weight", False),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Template factory: shared axes/inputs/outputs for all routing types
 # ---------------------------------------------------------------------------
@@ -921,6 +1033,46 @@ def _moe_fp8_block_scale_topk_init(**kwargs):
     return _moe_fp8_block_scale_standard_init(**kwargs)
 
 
+def _moe_fp8_block_scale_logit_bias_sigmoid_init(
+    *,
+    seq_len: int,
+    routing_method_type: int = 10,
+    num_experts: int = 256,
+    top_k: int = 8,
+    num_local_experts: int = 32,
+    hidden_size: int = 7168,
+    intermediate_size: int = 2048,
+    gemm1_out_size: int = 0,
+    num_hidden_blocks: int = 0,
+    num_intermediate_blocks: int = 0,
+    num_gemm1_out_blocks: int = 0,
+    norm_topk_prob: bool = True,
+    device: str = "cuda",
+    seed: int = 0,
+):
+    del routing_method_type
+    top_k = min(int(top_k), int(num_experts))
+    out = _moe_fp8_block_scale_standard_init(
+        seq_len=seq_len,
+        routing_method_type=10,
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_local_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        gemm1_out_size=gemm1_out_size,
+        num_hidden_blocks=num_hidden_blocks,
+        num_intermediate_blocks=num_intermediate_blocks,
+        num_gemm1_out_blocks=num_gemm1_out_blocks,
+        device=device,
+        seed=seed,
+    )
+    out["n_group"] = None
+    out["topk_group"] = None
+    out["norm_topk_prob"] = bool(norm_topk_prob)
+    return out
+
+
 _moe_fp8_block_scale_renormalize_init = _bind_init_dependency(
     _moe_fp8_block_scale_renormalize_init, _moe_fp8_block_scale_standard_init
 )
@@ -932,6 +1084,17 @@ _moe_fp8_block_scale_renormalize_naive_init = _bind_init_dependency(
 )
 _moe_fp8_block_scale_topk_init = _bind_init_dependency(
     _moe_fp8_block_scale_topk_init, _moe_fp8_block_scale_standard_init
+)
+cast(Any, _moe_fp8_block_scale_logit_bias_sigmoid_init)._trace_init_dependencies = (
+    _moe_fp8_block_scale_standard_init,
+)
+cast(Any, _moe_fp8_block_scale_logit_bias_sigmoid_init)._trace_init_const_axes = (
+    "num_experts",
+    "top_k",
+    "num_local_experts",
+    "hidden_size",
+    "intermediate_size",
+    "norm_topk_prob",
 )
 
 
@@ -1321,6 +1484,29 @@ trtllm_fp8_block_scale_moe_topk_routing_trace = _make_standard_moe_trace(
     init=_moe_fp8_block_scale_topk_init,
 )
 
+# RoutingMethodType.LogitBiasSigmoid = 10 — TopK(logits + bias) → Sigmoid(logits)
+trtllm_fp8_block_scale_moe_logit_bias_sigmoid_routing_trace = TraceTemplate(
+    op_type="moe",
+    name_prefix="moe_fp8_block_scale_logit_bias_sigmoid_routing",
+    description=(
+        "FP8 block scale MoE with LogitBiasSigmoid routing "
+        "(TopK on logits + bias, unbiased sigmoid weights with optional normalization)."
+    ),
+    axes={**_STANDARD_AXES, "norm_topk_prob": _norm_topk_prob_axis()},
+    inputs={
+        **_STANDARD_INPUTS,
+        "norm_topk_prob": Scalar(
+            "bool",
+            optional=True,
+            description="Whether to normalize selected top-k sigmoid weights (default True).",
+        ),
+    },
+    outputs=dict(_STANDARD_OUTPUTS),
+    tags=_STANDARD_TAGS,
+    reference=_trtllm_fp8_block_scale_moe_logit_bias_sigmoid_routing_reference,
+    init=_moe_fp8_block_scale_logit_bias_sigmoid_init,
+)
+
 # ---------------------------------------------------------------------------
 # Dispatch function — maps routing_method_type → TraceTemplate
 # ---------------------------------------------------------------------------
@@ -1332,7 +1518,8 @@ _MOE_TRACE_BY_ROUTING_TYPE = {
     3: trtllm_fp8_block_scale_moe_llama4_routing_trace,  # Llama4
     4: trtllm_fp8_block_scale_moe_renormalize_naive_routing_trace,  # RenormalizeNaive
     5: trtllm_fp8_block_scale_moe_topk_routing_trace,  # TopK
-    # 6 = Unspecified: no trace
+    10: trtllm_fp8_block_scale_moe_logit_bias_sigmoid_routing_trace,  # LogitBiasSigmoid
+    # 11 = Unspecified: no trace
 }
 
 
@@ -1346,7 +1533,7 @@ def trtllm_fp8_block_scale_moe_trace_dispatch(**kwargs):
         def trtllm_fp8_block_scale_moe(..., routing_method_type: int = 0, ...):
             ...
 
-    Returns ``None`` for ``RoutingMethodType.Unspecified`` (6), which
+    Returns ``None`` for ``RoutingMethodType.Unspecified`` (11), which
     suppresses trace generation.
 
     DeepSeekV3 calls with shared experts use a separate template.
@@ -1985,6 +2172,51 @@ def _trtllm_fp4_block_scale_moe_topk_routing_reference(
     )
 
 
+@torch.no_grad()
+def _trtllm_fp4_block_scale_moe_logit_bias_sigmoid_routing_reference(
+    routing_logits,
+    routing_bias,
+    hidden_states,
+    hidden_states_scale,
+    gemm1_weights,
+    gemm1_weights_scale,
+    gemm1_bias,
+    gemm2_weights,
+    gemm2_weights_scale,
+    gemm2_bias,
+    top_k,
+    local_expert_offset,
+    routed_scaling_factor,
+    *,
+    norm_topk_prob=True,
+    **activation_kwargs,
+):
+    """FP4 MoE with LogitBiasSigmoid routing."""
+    E_global = routing_logits.shape[1]
+    w_topk, topk_idx = _logit_bias_sigmoid_routing_weights(
+        routing_logits,
+        routing_bias,
+        top_k,
+        routed_scaling_factor,
+        norm_topk_prob=norm_topk_prob,
+    )
+    return _fp4_moe_run_experts(
+        hidden_states,
+        hidden_states_scale,
+        gemm1_weights,
+        gemm1_weights_scale,
+        gemm2_weights,
+        gemm2_weights_scale,
+        gemm1_bias,
+        gemm2_bias,
+        w_topk,
+        topk_idx,
+        local_expert_offset,
+        E_global,
+        **activation_kwargs,
+    )
+
+
 def _nvfp4_4over6_axis_value(kwargs: dict) -> int | None:
     """Wire code of an explicit ``nvfp4_4over6=``; ``None`` when unset.
 
@@ -2405,6 +2637,56 @@ def _moe_fp4_block_scale_topk_init(**kwargs):
     return _moe_fp4_block_scale_init(**kwargs)
 
 
+def _moe_fp4_block_scale_logit_bias_sigmoid_init(
+    *,
+    seq_len: int,
+    routing_method_type: int = 10,
+    num_experts: int = 256,
+    top_k: int = 8,
+    num_local_experts: int = 32,
+    hidden_size: int = 7168,
+    intermediate_size: int = 2048,
+    gemm1_out_size: int = 0,
+    num_packed_hidden: int = 0,
+    num_fp4_hidden_blocks: int = 0,
+    num_packed_intermediate: int = 0,
+    num_fp4_intermediate_blocks: int = 0,
+    norm_topk_prob: bool = True,
+    device: str = "cuda",
+    seed: int = 0,
+    activation_type: int = 3,
+    gemm1_alpha=None,
+    gemm1_beta=None,
+    gemm1_clamp_limit=None,
+):
+    del routing_method_type
+    top_k = min(int(top_k), int(num_experts))
+    out = _moe_fp4_block_scale_init(
+        seq_len=seq_len,
+        routing_method_type=10,
+        num_experts=num_experts,
+        top_k=top_k,
+        num_local_experts=num_local_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        gemm1_out_size=gemm1_out_size,
+        num_packed_hidden=num_packed_hidden,
+        num_fp4_hidden_blocks=num_fp4_hidden_blocks,
+        num_packed_intermediate=num_packed_intermediate,
+        num_fp4_intermediate_blocks=num_fp4_intermediate_blocks,
+        device=device,
+        seed=seed,
+        activation_type=activation_type,
+        gemm1_alpha=gemm1_alpha,
+        gemm1_beta=gemm1_beta,
+        gemm1_clamp_limit=gemm1_clamp_limit,
+    )
+    out["n_group"] = None
+    out["topk_group"] = None
+    out["norm_topk_prob"] = bool(norm_topk_prob)
+    return out
+
+
 _moe_fp4_block_scale_renormalize_init = _bind_init_dependency(
     _moe_fp4_block_scale_renormalize_init, _moe_fp4_block_scale_init
 )
@@ -2419,6 +2701,18 @@ _moe_fp4_block_scale_renormalize_naive_init = _bind_init_dependency(
 )
 _moe_fp4_block_scale_topk_init = _bind_init_dependency(
     _moe_fp4_block_scale_topk_init, _moe_fp4_block_scale_init
+)
+cast(Any, _moe_fp4_block_scale_logit_bias_sigmoid_init)._trace_init_dependencies = (
+    _moe_fp4_block_scale_init,
+)
+cast(Any, _moe_fp4_block_scale_logit_bias_sigmoid_init)._trace_init_const_axes = (
+    "num_experts",
+    "top_k",
+    "num_local_experts",
+    "hidden_size",
+    "intermediate_size",
+    "activation_type",
+    "norm_topk_prob",
 )
 
 
@@ -2563,6 +2857,29 @@ trtllm_fp4_block_scale_moe_topk_routing_trace = _make_standard_fp4_moe_trace(
     init=_moe_fp4_block_scale_topk_init,
 )
 
+# RoutingMethodType.LogitBiasSigmoid = 10 — TopK(logits + bias) → Sigmoid(logits)
+trtllm_fp4_block_scale_moe_logit_bias_sigmoid_routing_trace = TraceTemplate(
+    op_type="moe",
+    name_prefix="moe_fp4_block_scale_logit_bias_sigmoid_routing",
+    description=(
+        "NvFP4 block-scale MoE with LogitBiasSigmoid routing "
+        "(TopK on logits + bias, unbiased sigmoid weights with optional normalization)."
+    ),
+    axes={**_FP4_STANDARD_AXES, "norm_topk_prob": _norm_topk_prob_axis()},
+    inputs={
+        **_FP4_STANDARD_INPUTS,
+        "norm_topk_prob": Scalar(
+            "bool",
+            optional=True,
+            description="Whether to normalize selected top-k sigmoid weights (default True).",
+        ),
+    },
+    outputs=dict(_FP4_STANDARD_OUTPUTS),
+    tags=_FP4_STANDARD_TAGS,
+    reference=_trtllm_fp4_block_scale_moe_logit_bias_sigmoid_routing_reference,
+    init=_moe_fp4_block_scale_logit_bias_sigmoid_init,
+)
+
 _FP4_MOE_TRACE_BY_ROUTING_TYPE = {
     0: trtllm_fp4_block_scale_moe_default_routing_trace,
     1: trtllm_fp4_block_scale_moe_renormalize_routing_trace,
@@ -2570,7 +2887,8 @@ _FP4_MOE_TRACE_BY_ROUTING_TYPE = {
     3: trtllm_fp4_block_scale_moe_llama4_routing_trace,
     4: trtllm_fp4_block_scale_moe_renormalize_naive_routing_trace,
     5: trtllm_fp4_block_scale_moe_topk_routing_trace,
-    # 6 = Unspecified: no trace
+    10: trtllm_fp4_block_scale_moe_logit_bias_sigmoid_routing_trace,
+    # 11 = Unspecified: no trace
 }
 
 
@@ -2584,7 +2902,7 @@ def trtllm_fp4_block_scale_moe_trace_dispatch(**kwargs):
         def trtllm_fp4_block_scale_moe(..., routing_method_type: int = 0, ...):
             ...
 
-    Returns ``None`` for ``RoutingMethodType.Unspecified`` (6).
+    Returns ``None`` for ``RoutingMethodType.Unspecified`` (11).
     """
     routing_method_type = int(kwargs.get("routing_method_type", 0))
     if (
@@ -2689,11 +3007,14 @@ def _moe_bf16_run_experts(
             "expected 3 (SwiGLU), 7 (SwiGLUStep), 8 (GeGLUTanh), "
             "6 (ReLU2), or 12 (ClampedRelu2)"
         )
-    if activation_type == swiglu_step:
+    is_gated = activation_type not in (relu2, clamped_relu2)
+    if gemm1_weights.ndim == 4:
         gemm1_weights = gemm1_weights.transpose(1, 2).flatten(2)
+        if use_shuffled_weight:
+            gemm1_weights = _trtllm_unshuffle_weight(gemm1_weights, gated=is_gated)
+    if gemm2_weights.ndim == 4:
         gemm2_weights = gemm2_weights.transpose(1, 2).flatten(2)
         if use_shuffled_weight:
-            gemm1_weights = _trtllm_unshuffle_weight(gemm1_weights, gated=True)
             gemm2_weights = _trtllm_unshuffle_weight(gemm2_weights, gated=False)
     T, H = hidden_states.shape
     E_local, gemm1_out, _ = gemm1_weights.shape
@@ -2798,16 +3119,27 @@ def _trtllm_bf16_moe_reference(
     top_k,
     local_expert_offset,
     routed_scaling_factor=None,
+    routing_method_type=0,
+    norm_topk_prob=True,
     gemm1_alpha=None,
     gemm1_beta=None,
     gemm1_clamp_limit=None,
     activation_type=3,
     **_unused,
 ):
-    """Reference for TRT-LLM BF16 MoE (Default routing)."""
-    w_topk, topk_idx = _default_routing_weights(
-        routing_logits, routing_bias, top_k, routed_scaling_factor
-    )
+    """Reference for TRT-LLM BF16 MoE."""
+    if int(0 if routing_method_type is None else routing_method_type) == 10:
+        w_topk, topk_idx = _logit_bias_sigmoid_routing_weights(
+            routing_logits,
+            routing_bias,
+            top_k,
+            routed_scaling_factor,
+            norm_topk_prob=norm_topk_prob,
+        )
+    else:
+        w_topk, topk_idx = _default_routing_weights(
+            routing_logits, routing_bias, top_k, routed_scaling_factor
+        )
     return _moe_bf16_run_experts(
         hidden_states,
         gemm1_weights,
@@ -2946,15 +3278,26 @@ def _trtllm_fp8_per_tensor_scale_moe_reference(
     top_k,
     local_expert_offset,
     routed_scaling_factor=None,
+    routing_method_type=0,
+    norm_topk_prob=True,
     activation_type=3,
     gemm1_clamp_limit=None,
     **_unused,
 ):
     """Reference for TRT-LLM FP8 per-tensor scale MoE. Dequantizes per-expert."""
     E_local = gemm1_weights.shape[0]
-    w_topk, topk_idx = _default_routing_weights(
-        routing_logits, routing_bias, top_k, routed_scaling_factor
-    )
+    if int(0 if routing_method_type is None else routing_method_type) == 10:
+        w_topk, topk_idx = _logit_bias_sigmoid_routing_weights(
+            routing_logits,
+            routing_bias,
+            top_k,
+            routed_scaling_factor,
+            norm_topk_prob=norm_topk_prob,
+        )
+    else:
+        w_topk, topk_idx = _default_routing_weights(
+            routing_logits, routing_bias, top_k, routed_scaling_factor
+        )
     if int(activation_type) == 7:
         return _trtllm_fp8_per_tensor_step_run_experts(
             hidden_states,
@@ -3061,6 +3404,7 @@ cast(Any, _trtllm_bf16_moe_reference)._trace_reference_dependencies = (
     _moe_expert_param,
     _moe_bf16_run_experts,
     _default_routing_weights,
+    _logit_bias_sigmoid_routing_weights,
 )
 cast(Any, _trtllm_bf16_routed_moe_reference)._trace_reference_dependencies = (
     _trtllm_unshuffle_weight,
@@ -3073,6 +3417,7 @@ cast(Any, _trtllm_fp8_per_tensor_scale_moe_reference)._trace_reference_dependenc
     _moe_expert_param,
     _moe_bf16_run_experts,
     _default_routing_weights,
+    _logit_bias_sigmoid_routing_weights,
     _trtllm_fp8_per_tensor_step_run_experts,
 )
 cast(
@@ -3211,6 +3556,8 @@ def _trtllm_mxint4_block_scale_moe_reference(
     top_k,
     local_expert_offset,
     routed_scaling_factor=None,
+    routing_method_type=0,
+    norm_topk_prob=True,
     **_unused,
 ):
     """Reference for TRT-LLM MxInt4 block-scale MoE.
@@ -3241,9 +3588,18 @@ def _trtllm_mxint4_block_scale_moe_reference(
     W1 = W1 * s1.repeat_interleave(block1, dim=-1)
     W2 = W2 * s2.repeat_interleave(block2, dim=-1)
 
-    w_topk, topk_idx = _default_routing_weights(
-        routing_logits, routing_bias, top_k, routed_scaling_factor
-    )
+    if int(0 if routing_method_type is None else routing_method_type) == 10:
+        w_topk, topk_idx = _logit_bias_sigmoid_routing_weights(
+            routing_logits,
+            routing_bias,
+            top_k,
+            routed_scaling_factor,
+            norm_topk_prob=norm_topk_prob,
+        )
+    else:
+        w_topk, topk_idx = _default_routing_weights(
+            routing_logits, routing_bias, top_k, routed_scaling_factor
+        )
     return _moe_bf16_run_experts(
         hidden_states,
         W1,
@@ -3253,6 +3609,15 @@ def _trtllm_mxint4_block_scale_moe_reference(
         local_expert_offset,
         int(num_experts),
     )
+
+
+cast(Any, _trtllm_mxint4_block_scale_moe_reference)._trace_reference_dependencies = (
+    _trtllm_unshuffle_weight,
+    _moe_expert_param,
+    _moe_bf16_run_experts,
+    _default_routing_weights,
+    _logit_bias_sigmoid_routing_weights,
+)
 
 
 # CUTLASS fused MoE: precomputed token_selected_experts + token_final_scales
@@ -3554,7 +3919,16 @@ _TRTLLM_MOE_COMMON_INPUTS: dict[str, Tensor | Scalar] = {
     "routing_method_type": Scalar(
         "int32",
         optional=True,
-        description="0=Default, 1=Renormalize, 2=DeepSeekV3, 3=Llama4, 4=RenormalizeNaive, 5=TopK.",
+        description=(
+            "0=Default, 1=Renormalize, 2=DeepSeekV3, 3=Llama4, "
+            "4=RenormalizeNaive, 5=TopK, 6=SigmoidRenorm, 7=MiniMax2, "
+            "10=LogitBiasSigmoid."
+        ),
+    ),
+    "norm_topk_prob": Scalar(
+        "bool",
+        optional=True,
+        description="Whether to normalize top-k routing weights (SigmoidRenorm / LogitBiasSigmoid).",
     ),
 }
 
@@ -3598,7 +3972,11 @@ trtllm_bf16_moe_trace = TraceTemplate(
     op_type="moe",
     name_prefix="trtllm_bf16_moe",
     description="TRT-LLM BF16 MoE (no quantization).",
-    axes=dict(_TRTLLM_MOE_COMMON_AXES),
+    axes={
+        **_TRTLLM_MOE_COMMON_AXES,
+        "routing_method_type": _logit_bias_routing_method_axis(),
+        "norm_topk_prob": _norm_topk_prob_axis(),
+    },
     inputs={**_TRTLLM_MOE_COMMON_INPUTS, **_TRTLLM_BF16_SWIGLU_OA_INPUTS},
     outputs=dict(_TRTLLM_MOE_COMMON_OUTPUTS),
     tags=["status:verified", "backend:trtllm"],
@@ -3645,7 +4023,11 @@ trtllm_fp8_per_tensor_scale_moe_trace = TraceTemplate(
     op_type="moe",
     name_prefix="trtllm_fp8_per_tensor_scale_moe",
     description="TRT-LLM FP8 MoE with per-tensor activation/weight scales.",
-    axes=dict(_TRTLLM_MOE_COMMON_AXES),
+    axes={
+        **_TRTLLM_MOE_COMMON_AXES,
+        "routing_method_type": _logit_bias_routing_method_axis(),
+        "norm_topk_prob": _norm_topk_prob_axis(),
+    },
     inputs={
         **_TRTLLM_MOE_COMMON_INPUTS,
         "gemm1_clamp_limit": Tensor(
@@ -4038,6 +4420,14 @@ for _fp8_reference in (
         _fp8_moe_run_experts,
     )
 cast(
+    Any, _trtllm_fp8_block_scale_moe_logit_bias_sigmoid_routing_reference
+)._trace_reference_dependencies = (
+    _logit_bias_sigmoid_routing_weights,
+    _unswizzle_batched_sf_128x4,
+    _trtllm_unshuffle_weight,
+    _fp8_moe_run_experts,
+)
+cast(
     Any, _trtllm_fp8_block_scale_routed_moe_reference
 )._trace_reference_dependencies = (
     _step_decode_precomputed_routing,
@@ -4067,6 +4457,12 @@ for _fp4_reference in (
         Any, _fp4_reference
     )._trace_reference_dependencies = _FP4_REFERENCE_DEPENDENCIES
 cast(
+    Any, _trtllm_fp4_block_scale_moe_logit_bias_sigmoid_routing_reference
+)._trace_reference_dependencies = (
+    _logit_bias_sigmoid_routing_weights,
+    *_FP4_REFERENCE_DEPENDENCIES,
+)
+cast(
     Any, _trtllm_fp4_block_scale_routed_moe_reference
 )._trace_reference_dependencies = (
     *_FP4_REFERENCE_DEPENDENCIES,
@@ -4086,6 +4482,8 @@ trtllm_mxint4_block_scale_moe_trace = TraceTemplate(
         "num_mxint4_hidden_blocks": Const(abbrev=""),
         "num_packed_intermediate": Const(abbrev=""),
         "num_mxint4_intermediate_blocks": Const(abbrev=""),
+        "routing_method_type": _logit_bias_routing_method_axis(),
+        "norm_topk_prob": _norm_topk_prob_axis(),
     },
     inputs={
         "routing_logits": Tensor(
@@ -4119,7 +4517,20 @@ trtllm_mxint4_block_scale_moe_trace = TraceTemplate(
         "topk_group": Scalar("int32", optional=True),
         "local_expert_offset": Scalar("int32"),
         "routed_scaling_factor": Scalar("float32", optional=True),
-        "routing_method_type": Scalar("int32", optional=True),
+        "routing_method_type": Scalar(
+            "int32",
+            optional=True,
+            description=(
+                "0=Default, 1=Renormalize, 2=DeepSeekV3, 3=Llama4, "
+                "4=RenormalizeNaive, 5=TopK, 6=SigmoidRenorm, 7=MiniMax2, "
+                "10=LogitBiasSigmoid."
+            ),
+        ),
+        "norm_topk_prob": Scalar(
+            "bool",
+            optional=True,
+            description="Whether to normalize top-k routing weights (SigmoidRenorm / LogitBiasSigmoid).",
+        ),
     },
     outputs=dict(_TRTLLM_MOE_COMMON_OUTPUTS),
     tags=["status:experimental", "backend:trtllm", "quantization:mxint4"],
@@ -5683,6 +6094,8 @@ def _trtllm_gen_routing_init(
     num_experts: int = 256,
     top_k: int = 8,
     tile_tokens_dim: int = 8,
+    routing_method: int = 1,
+    norm_topk_prob: bool = True,
     # Derived from the axes above by Routing::getMaxNumCtasInBatchDim /
     # getMaxPermutedPaddedCount; accepted only so the signature carries every
     # Var axis, and recomputed rather than used.
@@ -5694,7 +6107,7 @@ def _trtllm_gen_routing_init(
 ):
     """Build inputs for the standalone trtllm-gen routing stage.
 
-    Uses Renormalize (TopK -> Softmax), the method with no bias/group
+    Defaults to Renormalize (TopK -> Softmax), the method with no bias/group
     parameters, so the bundle is valid for any ``num_experts``/``top_k``.
     """
     torch.manual_seed(seed)
@@ -5702,13 +6115,19 @@ def _trtllm_gen_routing_init(
     routing_logits = torch.randn(
         num_tokens, num_experts, dtype=torch.float32, device=device
     )
+    routing_method_int = int(routing_method)
+    routing_bias = (
+        torch.zeros(num_experts, dtype=torch.bfloat16, device=device)
+        if routing_method_int == 10
+        else None
+    )
     return {
         "routing_logits": routing_logits,
-        "routing_bias": None,
+        "routing_bias": routing_bias,
         # Plain int rather than RoutingMethodType.Renormalize: this source is
         # rendered into the dumped JSON and must exec standalone, without
         # flashinfer imports (see tests/trace/test_rendered_source_standalone.py).
-        "routing_method": 1,  # RoutingMethodType.Renormalize
+        "routing_method": routing_method_int,
         "top_k": top_k,
         "num_fused_shared_experts": 0,
         "n_group": 0,
@@ -5717,8 +6136,23 @@ def _trtllm_gen_routing_init(
         "local_num_experts": int(num_experts),
         "routed_scaling_factor": 1.0,
         "tile_tokens_dim": int(tile_tokens_dim),
-        "norm_topk_prob": True,
+        "norm_topk_prob": bool(norm_topk_prob),
     }
+
+
+cast(Any, _trtllm_gen_routing_init)._trace_init_const_axes = (
+    "num_experts",
+    "top_k",
+    "tile_tokens_dim",
+    "routing_method",
+    "norm_topk_prob",
+)
+
+
+def _trtllm_gen_routing_method_axis_value(kwargs: dict) -> int | None:
+    """Return 10 for LogitBiasSigmoid, else None (preserves existing trtllm_gen_routing names)."""
+    val = kwargs.get("routing_method")
+    return 10 if val is not None and int(val) == 10 else None
 
 
 trtllm_gen_routing_trace = TraceTemplate(
@@ -5742,6 +6176,12 @@ trtllm_gen_routing_trace = TraceTemplate(
         "num_experts": Const(abbrev="e"),
         "top_k": Const(abbrev="k"),
         "tile_tokens_dim": Const(abbrev="t"),
+        "routing_method": Const(
+            abbrev="rm",
+            description="10 for LogitBiasSigmoid; absent for legacy methods.",
+            extract=_trtllm_gen_routing_method_axis_value,
+        ),
+        "norm_topk_prob": _norm_topk_prob_axis(),
         "max_num_ctas": Var(description="Routing::getMaxNumCtasInBatchDim bound."),
         "max_num_padded_tokens": Var(
             description="Routing::getMaxPermutedPaddedCount bound."
