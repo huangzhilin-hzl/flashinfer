@@ -1,0 +1,18 @@
+csrc/nv_internal/tensorrt_llm/kernels/quantization.cuh
+  h_65d95dfcbf63bf 955,1106
+flashinfer/quantization/fp4_quantization.py
+  h_65d95dfcbf63bf 300,305,307-313,315-316
+tests/utils/test_fp4_dispatch.py
+  h_65d95dfcbf63bf 462,472-476,483,487-489,501-502,504-508,510-513
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9174f5dd3a07b29d000aaa60d8b40d7b09bfa304",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
