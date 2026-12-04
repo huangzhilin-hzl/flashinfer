@@ -1,0 +1,24 @@
+csrc/xqa/barriers.cuh
+  h_65d95dfcbf63bf 404
+csrc/xqa/mha.cu
+  h_65d95dfcbf63bf 84-89,2039,2045,2072-2074,2191-2193,2195,2440-2441,2632-2635,2658-2662,2669,2672,2725,2730,2738,2741,2766,2813,2850,2863,2891,2912-2914,2933,2937,2956,2963
+csrc/xqa/xqa_wrapper.cu
+  h_65d95dfcbf63bf 103-104
+flashinfer/jit/xqa.py
+  h_65d95dfcbf63bf 17,43-51,54-61,71,92,103-107,110-112,185-187,193,203-208,233
+tests/attention/test_xqa_batch_decode.py
+  h_65d95dfcbf63bf 11,1504,1669,1750,1849-1947,2036-2037,2057-2066,2158-2159,2179-2184,2290-2330,2336,2341,2359,2403-2404,2408,2415,2424,2427,2447-2450
+tests/jit/test_xqa_sm90_spec_dec.py
+  h_65d95dfcbf63bf 32,437-495
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2388a035f936f02623108274774643505979d567",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
