@@ -63,6 +63,7 @@ class Workspace(Bf16Workspace):
     activation_q: torch.Tensor
     activation_scale: torch.Tensor
     amax_partials: torch.Tensor
+    dummy_amax: torch.Tensor
 
 
 def allocate_workspace(*, activation_fp8: bool, block_scaled: bool, **kwargs):
@@ -90,8 +91,6 @@ def allocate_workspace(*, activation_fp8: bool, block_scaled: bool, **kwargs):
     # capacity stores expert-padded rows for the independently tuned sorted path.
     xq, xs = buffers(max_rows, hidden)
     xq_unsorted, xs_unsorted = buffers(tokens, hidden)
-    if activation_fp8 and not block_scaled:
-        xs_unsorted = xs
     aq, ass = buffers(max_rows, inter)
     if kwargs["is_gated"]:
         base.gemm1_out = torch.empty(
@@ -118,6 +117,7 @@ def allocate_workspace(*, activation_fp8: bool, block_scaled: bool, **kwargs):
         activation_q=aq,
         activation_scale=ass,
         amax_partials=torch.empty(partials, device=device),
+        dummy_amax=torch.empty(1, dtype=torch.float32, device=device),
     )
 
 
@@ -297,53 +297,73 @@ def quantize(
 
 
 @ct.function
-def _pack_sorted_impl(X, XS, SLOTS, OUT, OS, TOP_K: ConstInt, MX: ConstBool):
+def _gather_source_rows(SLOTS, TOP_K: ConstInt):
     rows = ct.bid(0) * 16 + ct.arange(16, dtype=ct.int32)
-    columns = ct.bid(1) * 128 + ct.arange(128, dtype=ct.int32)
     slots = ct.gather(SLOTS, (rows,), check_bounds=True, padding_value=2147483647)
-    source_rows = ct.reshape(slots // TOP_K, (16, 1))
+    return ct.reshape(slots // TOP_K, (16, 1))
+
+
+@ct.function
+def _copy_sorted_tile(SRC, source_rows, DST, WIDTH: ConstInt):
+    columns = ct.bid(1) * WIDTH + ct.arange(WIDTH, dtype=ct.int32)
     values = ct.gather(
-        X,
-        (source_rows, ct.reshape(columns, (1, 128))),
+        SRC,
+        (source_rows, ct.reshape(columns, (1, WIDTH))),
         check_bounds=True,
         padding_value=0,
     )
-    ct.store(OUT, (ct.bid(0), ct.bid(1)), values)
-    if MX:
-        groups = ct.bid(1) * 4 + ct.arange(4, dtype=ct.int32)
-        scales = ct.gather(
-            XS,
-            (source_rows, ct.reshape(groups, (1, 4))),
-            check_bounds=True,
-            padding_value=0,
-        )
-        ct.store(OS, (ct.bid(0), ct.bid(1)), scales)
+    ct.store(DST, (ct.bid(0), ct.bid(1)), values)
+
+
+@ct.function
+def _pack_sorted_values_impl(X, SLOTS, OUT, TOP_K: ConstInt):
+    source_rows = _gather_source_rows(SLOTS, TOP_K)
+    _copy_sorted_tile(X, source_rows, OUT, 128)
 
 
 @ct.kernel
-def _pack_sorted(X, XS, SLOTS, OUT, OS, TOP_K: ConstInt, MX: ConstBool):
-    _pack_sorted_impl(X, XS, SLOTS, OUT, OS, TOP_K, MX)
+def _pack_sorted_values(X, SLOTS, OUT, TOP_K: ConstInt):
+    _pack_sorted_values_impl(X, SLOTS, OUT, TOP_K)
 
 
 @ct.kernel
-def _pack_sorted_i64(
+def _pack_sorted_values_i64(
+    X: ct.IndexedWithInt64,
+    SLOTS,
+    OUT: ct.IndexedWithInt64,
+    TOP_K: ConstInt,
+):
+    _pack_sorted_values_impl(X, SLOTS, OUT, TOP_K)
+
+
+@ct.function
+def _pack_sorted_mx_impl(X, XS, SLOTS, OUT, OS, TOP_K: ConstInt):
+    source_rows = _gather_source_rows(SLOTS, TOP_K)
+    _copy_sorted_tile(X, source_rows, OUT, 128)
+    _copy_sorted_tile(XS, source_rows, OS, 4)
+
+
+@ct.kernel
+def _pack_sorted_mx(X, XS, SLOTS, OUT, OS, TOP_K: ConstInt):
+    _pack_sorted_mx_impl(X, XS, SLOTS, OUT, OS, TOP_K)
+
+
+@ct.kernel
+def _pack_sorted_mx_i64(
     X: ct.IndexedWithInt64,
     XS: ct.IndexedWithInt64,
     SLOTS,
     OUT: ct.IndexedWithInt64,
     OS: ct.IndexedWithInt64,
     TOP_K: ConstInt,
-    MX: ConstBool,
 ):
-    _pack_sorted_impl(X, XS, SLOTS, OUT, OS, TOP_K, MX)
+    _pack_sorted_mx_impl(X, XS, SLOTS, OUT, OS, TOP_K)
 
 
 @ct.function
 def _pack_quantize_mx_impl(X, SLOTS, OUT, OS, TOP_K: ConstInt):
-    rows = ct.bid(0) * 16 + ct.arange(16, dtype=ct.int32)
     columns = ct.bid(1) * 128 + ct.arange(128, dtype=ct.int32)
-    slots = ct.gather(SLOTS, (rows,), check_bounds=True, padding_value=2147483647)
-    source_rows = ct.reshape(slots // TOP_K, (16, 1))
+    source_rows = _gather_source_rows(SLOTS, TOP_K)
     values = ct.astype(
         ct.gather(
             X,
@@ -382,10 +402,8 @@ def _pack_quantize_mx_i64(
 
 @ct.function
 def _pack_quantize_tensor_impl(X, SCALE, SLOTS, OUT, TOP_K: ConstInt):
-    rows = ct.bid(0) * 16 + ct.arange(16, dtype=ct.int32)
     columns = ct.bid(1) * 128 + ct.arange(128, dtype=ct.int32)
-    slots = ct.gather(SLOTS, (rows,), check_bounds=True, padding_value=2147483647)
-    source_rows = ct.reshape(slots // TOP_K, (16, 1))
+    source_rows = _gather_source_rows(SLOTS, TOP_K)
     values = ct.astype(
         ct.gather(
             X,
@@ -628,15 +646,31 @@ def _gated_activation_quantize_tensor_i64(
 
 @ct.function
 def _e8m0_to_bfloat16(scale):
-    exponent = ct.astype(ct.bitcast(scale, ct.uint8), ct.uint16)
-    bits = ct.where(exponent == 0, 1 << 6, exponent << 7)
+    if scale.dtype == ct.uint8:
+        raw = scale
+    else:
+        raw = ct.bitcast(scale, ct.uint8)
+    exponent = ct.astype(raw, ct.uint16)
+    bits = ct.where(
+        exponent == 0,
+        1 << 6,
+        ct.where(exponent == 255, 0x7FC0, exponent << 7),
+    )
     return ct.bitcast(bits, ct.bfloat16)
 
 
 @ct.function
 def _e8m0_to_float32(scale):
-    exponent = ct.astype(ct.bitcast(scale, ct.uint8), ct.uint32)
-    bits = ct.where(exponent == 0, 1 << 22, exponent << 23)
+    if scale.dtype == ct.uint8:
+        raw = scale
+    else:
+        raw = ct.bitcast(scale, ct.uint8)
+    exponent = ct.astype(raw, ct.uint32)
+    bits = ct.where(
+        exponent == 0,
+        1 << 22,
+        ct.where(exponent == 255, 0x7FC00000, exponent << 23),
+    )
     return ct.bitcast(bits, ct.float32)
 
 
@@ -1452,7 +1486,7 @@ def _grouped_impl(
                             )
                         )
                         if not A8:
-                            ws = ct.exp2(ct.astype(ws, ct.int32) - 127)
+                            ws = _e8m0_to_float32(ws)
                 if A8:
                     if MX:
                         groups = ct.reshape(
@@ -1661,44 +1695,75 @@ def grouped_gemm(
 
 
 def _pack_sorted_input(
-    x,
-    xs,
-    slots,
-    out,
-    out_scale,
+    x: torch.Tensor,
+    slots: torch.Tensor,
+    out: torch.Tensor,
     *,
-    top_k,
-    block_scaled,
-    quantize_input,
-):
+    top_k: int,
+    quantize_input: bool = False,
+    scale_in: torch.Tensor | None = None,
+    scale_out: torch.Tensor | None = None,
+) -> None:
+    if quantize_input:
+        if (scale_in is None) == (scale_out is None):
+            raise ValueError(
+                "quantize_input=True requires exactly one of scale_in "
+                "(per-tensor) or scale_out (block-scaled)"
+            )
+    elif (scale_in is None) != (scale_out is None):
+        raise ValueError(
+            "quantize_input=False requires both scale_in and scale_out "
+            "(block-scaled) or neither (value-only)"
+        )
     stream = torch.cuda.current_stream(x.device)
     grid = ((out.shape[0] + 15) // 16, (out.shape[1] + 127) // 128)
     if quantize_input:
-        if block_scaled:
-            kernel = (
-                _pack_quantize_mx_i64
-                if needs_int64_indexing(x, out, out_scale)
-                else _pack_quantize_mx
+        if scale_out is not None:
+            ct.launch(
+                stream,
+                grid,
+                (
+                    _pack_quantize_mx_i64
+                    if needs_int64_indexing(x, out, scale_out)
+                    else _pack_quantize_mx
+                ),
+                (x, slots, out, scale_out, top_k),
             )
-            ct.launch(stream, grid, kernel, (x, slots, out, out_scale, top_k))
         else:
-            kernel = (
-                _pack_quantize_tensor_i64
-                if needs_int64_indexing(x, out)
-                else _pack_quantize_tensor
+            assert scale_in is not None
+            ct.launch(
+                stream,
+                grid,
+                (
+                    _pack_quantize_tensor_i64
+                    if needs_int64_indexing(x, out)
+                    else _pack_quantize_tensor
+                ),
+                (x, scale_in, slots, out, top_k),
             )
-            ct.launch(stream, grid, kernel, (x, xs, slots, out, top_k))
         return
-    kernel = (
-        _pack_sorted_i64
-        if needs_int64_indexing(x, xs, out, out_scale)
-        else _pack_sorted
-    )
+    if scale_in is None:
+        ct.launch(
+            stream,
+            grid,
+            (
+                _pack_sorted_values_i64
+                if needs_int64_indexing(x, out)
+                else _pack_sorted_values
+            ),
+            (x, slots, out, top_k),
+        )
+        return
+    assert scale_out is not None
     ct.launch(
         stream,
         grid,
-        kernel,
-        (x, xs, slots, out, out_scale, top_k, block_scaled),
+        (
+            _pack_sorted_mx_i64
+            if needs_int64_indexing(x, scale_in, out, scale_out)
+            else _pack_sorted_mx
+        ),
+        (x, scale_in, slots, out, scale_out, top_k),
     )
 
 
@@ -1780,6 +1845,7 @@ def sorted_grouped_gemm(
     persistent_factor=0,
     amax_partials=None,
     amax_scale=None,
+    unused_amax=None,
 ):
     if not activation_fp8:
         if torch.cuda.get_device_capability(x.device)[0] < 9:
@@ -1800,7 +1866,11 @@ def sorted_grouped_gemm(
             )
         partials = amax_partials[:partial_count]
     else:
-        partials = out
+        partials = (
+            unused_amax
+            if unused_amax is not None
+            else torch.empty(1, dtype=torch.float32, device=out.device)
+        )
     use_i64 = needs_int64_indexing(x, xs, w, ws, out)
     grid_m = full_grid_m
     kernel = _sorted_grouped_i64 if use_i64 else _sorted_grouped
@@ -1937,53 +2007,55 @@ def run_moe(
         xs = workspace.input_scale[:rows] if block_scaled else workspace.input_scale
         if activation_fp8:
             if fuse_quantization:
-                if not block_scaled:
+                if block_scaled:
+                    _pack_sorted_input(
+                        hidden_states,
+                        slots,
+                        x,
+                        top_k=top_k,
+                        quantize_input=True,
+                        scale_out=xs,
+                    )
+                else:
                     _quantize_scale(hidden_states, xs, workspace.amax_partials)
-                _pack_sorted_input(
-                    hidden_states,
-                    xs,
-                    slots,
-                    x,
-                    xs,
-                    top_k=top_k,
-                    block_scaled=block_scaled,
-                    quantize_input=True,
-                )
+                    _pack_sorted_input(
+                        hidden_states,
+                        slots,
+                        x,
+                        top_k=top_k,
+                        quantize_input=True,
+                        scale_in=xs,
+                    )
             else:
                 unsorted_x = workspace.input_q_unsorted[:tokens]
-                unsorted_xs = (
-                    workspace.input_scale_unsorted[:tokens]
-                    if block_scaled
-                    else workspace.input_scale_unsorted
-                )
-                quantize(
-                    hidden_states,
-                    unsorted_x,
-                    unsorted_xs,
-                    workspace.amax_partials,
-                    block_scaled=block_scaled,
-                )
-                _pack_sorted_input(
-                    unsorted_x,
-                    unsorted_xs,
-                    slots,
-                    x,
-                    xs,
-                    top_k=top_k,
-                    block_scaled=block_scaled,
-                    quantize_input=False,
-                )
+                if block_scaled:
+                    unsorted_xs = workspace.input_scale_unsorted[:tokens]
+                    quantize(
+                        hidden_states,
+                        unsorted_x,
+                        unsorted_xs,
+                        workspace.amax_partials,
+                        block_scaled=True,
+                    )
+                    _pack_sorted_input(
+                        unsorted_x,
+                        slots,
+                        x,
+                        top_k=top_k,
+                        scale_in=unsorted_xs,
+                        scale_out=xs,
+                    )
+                else:
+                    quantize(
+                        hidden_states,
+                        unsorted_x,
+                        xs,
+                        workspace.amax_partials,
+                        block_scaled=False,
+                    )
+                    _pack_sorted_input(unsorted_x, slots, x, top_k=top_k)
         else:
-            _pack_sorted_input(
-                hidden_states,
-                xs,
-                slots,
-                x,
-                xs,
-                top_k=top_k,
-                block_scaled=False,
-                quantize_input=False,
-            )
+            _pack_sorted_input(hidden_states, slots, x, top_k=top_k)
         input_scale = xs
         activation_out = workspace.activation_out[:rows]
         xs = (
@@ -2022,11 +2094,8 @@ def run_moe(
                 if activation.is_gated and not fuse_gated_gemm1
                 else activation_out
             )
-            gemm1_partial_count = (
-                (slots.numel() + block_size - 1)
-                // block_size
-                * (g1.shape[1] + gemm1_config.tile_n - 1)
-                // gemm1_config.tile_n
+            gemm1_partial_count = ((slots.numel() + block_size - 1) // block_size) * (
+                (g1.shape[1] + gemm1_config.tile_n - 1) // gemm1_config.tile_n
             )
             fuse_gemm1_amax = (
                 activation_fp8
@@ -2057,6 +2126,7 @@ def run_moe(
                 persistent_factor=persistent_factors[0],
                 amax_partials=(workspace.amax_partials if fuse_gemm1_amax else None),
                 amax_scale=(xs if fuse_gemm1_amax else None),
+                unused_amax=workspace.dummy_amax,
             )
             x = activation_out
             fused_activation_quantize = (
@@ -2112,6 +2182,7 @@ def run_moe(
             block_size=block_size,
             num_sms=num_sms,
             persistent_factor=persistent_factors[1],
+            unused_amax=workspace.dummy_amax,
         )
         tile_h = _combine_tile_h(tokens, hidden)
         ct.launch(
