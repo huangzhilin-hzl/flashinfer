@@ -3462,6 +3462,11 @@ class CuTileBf16Runner(MoERunner):
             raise NotImplementedError(
                 f"{type(self).__name__} does not support PDL launches."
             )
+        if self.config.quant.swizzled_scale_factors is True:
+            raise NotImplementedError(
+                f"{type(self).__name__} takes BF16 inputs and quantizes in-kernel; "
+                "swizzled_scale_factors=True is supported by the CUTLASS MXFP8 runners only."
+            )
         if self._device_arch not in self._supported_archs:
             raise RuntimeError(
                 f"{type(self).__name__} does not support SM{self._device_arch}; "
