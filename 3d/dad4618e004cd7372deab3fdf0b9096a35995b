@@ -1,0 +1,30 @@
+csrc/xqa/barriers.cuh
+  h_65d95dfcbf63bf 404
+csrc/xqa/mha.cu
+  h_65d95dfcbf63bf 84-89,672,1543-1544,1548-1550,2149-2153,2173-2175,2212-2214,2398-2399,2406,2408-2412,2415-2418,2428,2604-2617,2623,2626,2659-2660,2679,2684,2692,2695,2720,2767,2804,2810,2817,2845,2847-2850,2859,2866-2868,2876-2878,2887,2891,2903-2904,2910,2917,3165-3167,3172-3178,3185-3230
+csrc/xqa/mha.h
+  h_65d95dfcbf63bf 169-171,222-224
+csrc/xqa/mha_sm90.cu
+  h_65d95dfcbf63bf 35-37,3060-3072,3079-3120,3122-3123
+csrc/xqa/xqa_wrapper.cu
+  h_65d95dfcbf63bf 101-114,136-138,161-163
+flashinfer/jit/xqa.py
+  h_65d95dfcbf63bf 80,82-86
+flashinfer/xqa.py
+  h_65d95dfcbf63bf 369-375
+tests/attention/test_xqa_batch_decode.py
+  h_65d95dfcbf63bf 11,1333-1790
+tests/jit/test_xqa_mtp_heuristic.py
+  h_65d95dfcbf63bf 262-292
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3ddad4618e004cd7372deab3fdf0b9096a35995b",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
