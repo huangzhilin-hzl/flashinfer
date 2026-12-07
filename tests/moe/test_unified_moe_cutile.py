@@ -2408,6 +2408,111 @@ def test_cutile_fp8_shared_weight_views(a16, a8):
     assert all(a is b for a, b in zip(inputs[4:], other_inputs[4:], strict=True))
 
 
+def test_cutile_fp8_shared_contracts_and_no_alias(monkeypatch):
+    _require_cutile_fp8(CuTileFp8PerTensorConfig)
+    import cuda.tile as ct
+    from flashinfer.fused_moe.cutile.fp8 import _pack_sorted_input
+
+    device = torch.device("cuda")
+    swizzled_cfg = MoEConfig(
+        routing=RoutingConfig(num_experts=4, top_k=2),
+        quant=QuantConfig(
+            QuantFormat.FP8PerTensor,
+            QuantFormat.FP8PerTensor,
+            swizzled_scale_factors=True,
+        ),
+        activation=SwiGLU(),
+        experts=ExpertConfig(intermediate_size=128),
+        backend=BackendOptions((CuTileFp8PerTensorConfig(),)),
+        execution=ExecutionConfig(tune_max_num_tokens=128),
+    )
+    with pytest.raises(NotImplementedError, match="swizzled_scale_factors=True"):
+        CuTileFp8PerTensorRunner(swizzled_cfg, device).check_support()
+
+    dummy = torch.empty((16, 128), device=device, dtype=torch.bfloat16)
+    dummy_slots = torch.zeros(16, device=device, dtype=torch.int32)
+    dummy_scale = torch.ones(1, device=device, dtype=torch.float32)
+    for bad_kwargs in (
+        {"quantize_input": True},
+        {"quantize_input": True, "scale_in": dummy_scale, "scale_out": dummy_scale},
+        {"quantize_input": False, "scale_in": dummy_scale},
+        {"quantize_input": False, "scale_out": dummy_scale},
+    ):
+        with pytest.raises(ValueError, match="scale_in"):
+            _pack_sorted_input(dummy, dummy_slots, dummy, top_k=2, **bad_kwargs)
+
+    orig_launch = ct.launch
+
+    def checked_launch(stream, grid, kernel, args):
+        seen_ids: set[int] = set()
+        seen_ptrs: set[int] = set()
+        for arg in args:
+            if isinstance(arg, torch.Tensor):
+                assert id(arg) not in seen_ids, f"aliased tensor object in {kernel}"
+                seen_ids.add(id(arg))
+                if arg.numel() > 0:
+                    ptr = arg.data_ptr()
+                    assert ptr not in seen_ptrs, f"overlapping data_ptr in {kernel}"
+                    seen_ptrs.add(ptr)
+        return orig_launch(stream, grid, kernel, args)
+
+    monkeypatch.setattr(ct, "launch", checked_launch)
+    for activation in (SwiGLU(), ReLU2()):
+        runner, inputs, expected, _, _ = _make_cutile_fp8_case(
+            _CUTILE_FP8_MODES[1], activation
+        )
+        fallback = runner._fallback_tactic(inputs)
+        for execution_mode in (0, 1, 2, 3, 4):
+            actual = runner.forward(inputs, (execution_mode, *fallback))
+            torch.testing.assert_close(actual, expected, atol=0.03, rtol=0.03)
+
+    bf16_runner, bf16_inputs, bf16_expected, _, _ = _make_cutile_fp8_case(
+        _CUTILE_FP8_MODES[0], ReLU2()
+    )
+    bf16_fallback = bf16_runner._fallback_tactic(bf16_inputs)
+    bf16_actual = bf16_runner.forward(bf16_inputs, (1, *bf16_fallback))
+    torch.testing.assert_close(bf16_actual, bf16_expected, atol=0.03, rtol=0.03)
+
+    major, minor = torch.cuda.get_device_capability()
+    if CuTileMxfp8Config.supported(major * 10 + minor):
+        mx_runner, mx_inputs, mx_expected, _, _ = _make_cutile_fp8_case(
+            _CUTILE_FP8_MODES[3], SwiGLU()
+        )
+        mx_fallback = mx_runner._fallback_tactic(mx_inputs)
+        for execution_mode in (1, 2):
+            mx_actual = mx_runner.forward(mx_inputs, (execution_mode, *mx_fallback))
+            torch.testing.assert_close(mx_actual, mx_expected, atol=0.03, rtol=0.03)
+
+
+def test_cutile_e8m0_decoders_match_torch_and_preserve_nan():
+    _require_cutile_fp8(CuTileMxfp8Bf16Config)
+    import cuda.tile as ct
+    from flashinfer.fused_moe.cutile.fp8 import _e8m0_to_bfloat16, _e8m0_to_float32
+
+    @ct.kernel
+    def _decode_all_e8m0(IN_U8, OUT_F32, OUT_BF16):
+        raw = ct.load(IN_U8, (0,), (256,))
+        ct.store(OUT_F32, (0,), _e8m0_to_float32(raw))
+        ct.store(OUT_BF16, (0,), _e8m0_to_bfloat16(raw))
+
+    raw_bytes = torch.arange(256, dtype=torch.uint8, device="cuda")
+    out_f32 = torch.empty(256, dtype=torch.float32, device="cuda")
+    out_bf16 = torch.empty(256, dtype=torch.bfloat16, device="cuda")
+    ct.launch(
+        torch.cuda.current_stream(),
+        (1,),
+        _decode_all_e8m0,
+        (raw_bytes, out_f32, out_bf16),
+    )
+
+    ref_f32 = raw_bytes.view(torch.float8_e8m0fnu).float()
+    ref_bf16 = raw_bytes.view(torch.float8_e8m0fnu).bfloat16()
+    torch.testing.assert_close(out_f32[:255], ref_f32[:255], atol=0, rtol=0)
+    torch.testing.assert_close(out_bf16[:255], ref_bf16[:255], atol=0, rtol=0)
+    assert torch.isnan(out_f32[255]) and not torch.isinf(out_f32[255])
+    assert torch.isnan(out_bf16[255]) and not torch.isinf(out_bf16[255])
+
+
 @pytest.mark.parametrize("block_scaled", (False, True), ids=("per_tensor", "mxfp8"))
 def test_cutile_fp8_quantization_tails(block_scaled):
     _require_cutile_fp8(CuTileMxfp8Config if block_scaled else CuTileFp8PerTensorConfig)
