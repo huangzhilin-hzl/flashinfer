@@ -408,6 +408,7 @@ def parse_attention_args(line, parser):
             "prims_ts",  # Accepted alias for the Python module spelling.
             "cute-dsl-prims",
             "cake",
+            "xqa",
         ],
         help="Kernel backends to test. Default: fa2, except DSV4 sparse MLA defaults to trtllm-gen. prims-ts selects the experimental task-scheduled Blackwell backend for the wrapper attention routines. cake selects the Cake FMHA backend for the Nemotron 3.5 Super NVFP4-KV geometry. backend=auto is supported for BatchDecodeWithPagedKVCacheWrapper, BatchPrefillWithPagedKVCacheWrapper, and BatchMLAPagedAttentionWrapper (where it pairs with --autotune to select between trtllm-gen and cute-dsl).",
     )
@@ -512,6 +513,12 @@ def parse_attention_args(line, parser):
             "to all draft tokens (e.g. DFlash-style drafters). The KV prefix is "
             "always fully visible."
         ),
+    )
+    parser.add_argument(
+        "--window_left",
+        type=int,
+        default=-1,
+        help="Left sliding-window size for paged decode (-1 disables sliding window).",
     )
     parser.add_argument(
         "--random_actual_seq_len",
@@ -795,6 +802,7 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
     s_qo = args.s_qo
     speculative_decode = s_qo > 1
     spec_dec_mask_mode = args.spec_dec_mask
+    window_left = args.window_left
     effective_causal = speculative_decode and spec_dec_mask_mode == "causal"
     s_kv = args.s_kv
     num_qo_heads = args.num_qo_heads
@@ -965,6 +973,15 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
             reason = "uses implicit causal masking and does not support full-mask speculative decode"
         if reason is not None:
             _drop_backend(backends, "cake", reason)
+
+    if window_left >= 0:
+        for unsupported in ("cudnn", "cudnn-native", "prims-ts", "cake"):
+            while unsupported in backends:
+                _drop_backend(
+                    backends,
+                    unsupported,
+                    "does not support --window_left >= 0 in this benchmark routine",
+                )
 
     if len(backends) == 0:
         print("[ERROR] No backends to test. Exiting.")
@@ -1161,6 +1178,7 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
                 # Multi-token rows are a plan-time property (the deprecated
                 # run-time q_len_per_req only validates against it).
                 q_len_per_req=s_qo,
+                window_left=window_left,
             )
             resolved_backends[backend] = backend_wrappers[backend].resolved_backend
         else:
@@ -1303,7 +1321,7 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
                 batch_offsets_o=ragged_q,
                 out=out,
             )
-        elif backend in ("trtllm-native", "cake"):
+        elif backend in ("trtllm-native", "cake", "xqa"):
             return flashinfer.decode.trtllm_batch_decode_with_kv_cache(
                 query=q.contiguous(),
                 kv_cache=kv_cache,
@@ -1313,13 +1331,18 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
                 max_seq_len=s_kv,
                 bmm1_scale=scale if k_scale is None else k_scale * scale,
                 bmm2_scale=1.0 if v_scale is None else v_scale,
+                window_left=-1 if backend == "cake" else window_left,
                 kv_layout="HND",
-                backend="cake" if backend == "cake" else "auto",
+                backend="xqa"
+                if backend == "xqa"
+                else ("cake" if backend == "cake" else "auto"),
                 q_len_per_req=s_qo,
                 mask=None if backend == "cake" else speculative_mask,
                 kv_cache_sf=kv_cache_sf,
                 enable_pdl=args.enable_pdl,
-                multi_ctas_kv_counter_buffer=gqa_multi_ctas_kv_counter_buffer,
+                multi_ctas_kv_counter_buffer=None
+                if backend == "xqa"
+                else gqa_multi_ctas_kv_counter_buffer,
                 out=out,
                 out_dtype=o_data_type,
             )
@@ -1450,7 +1473,7 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
     if run_refcheck and not has_reference_output and len(tested_backends) > 1:
         reference_backend, reference_output = _select_reference_output(
             outputs,
-            ["trtllm-gen", "trtllm-native", "cudnn", "auto", "prims-ts"],
+            ["trtllm-gen", "trtllm-native", "xqa", "cudnn", "auto", "prims-ts"],
         )
         has_reference_output = reference_backend is not None
     if len(tested_backends) > 1:
@@ -1483,10 +1506,15 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
             median_time = np.median(backend_times[backend])
             std_time = np.std(backend_times[backend])
             actual_seq_lens_kv_flat = actual_seq_lens_kv.flatten().to("cpu")
-            actual_seq_lens_q_flat = torch.full_like(actual_seq_lens_kv_flat, s_qo)
+            eff_seq_lens_kv_flat = (
+                actual_seq_lens_kv_flat.clamp_max(window_left + s_qo)
+                if window_left >= 0
+                else actual_seq_lens_kv_flat
+            )
+            actual_seq_lens_q_flat = torch.full_like(eff_seq_lens_kv_flat, s_qo)
             tflops = attention_tflops_per_sec_with_actual_seq_lens(
                 actual_seq_lens_q_flat,
-                actual_seq_lens_kv_flat,
+                eff_seq_lens_kv_flat,
                 head_dim_qk,
                 head_dim_vo,
                 num_qo_heads,
@@ -1495,7 +1523,7 @@ def testBatchDecodeWithPagedKVCacheWrapper(args):
             )
             tb_per_sec = attention_tb_per_sec_with_actual_seq_lens(
                 actual_seq_lens_q_flat,
-                actual_seq_lens_kv_flat,
+                eff_seq_lens_kv_flat,
                 head_dim_qk,
                 head_dim_vo,
                 num_qo_heads,
