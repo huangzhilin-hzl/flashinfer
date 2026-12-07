@@ -1,0 +1,14 @@
+csrc/xqa/mha.cu
+  h_65d95dfcbf63bf 2039,2041-2042,2044,2075-2077
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6e76f67156dd3a9ab3506f6e0d0fe7a1e3631125",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}

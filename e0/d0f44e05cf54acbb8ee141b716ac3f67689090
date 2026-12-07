@@ -1,0 +1,18 @@
+flashinfer/jit/xqa.py
+  h_65d95dfcbf63bf 68-75,77,81-83
+tests/attention/test_xqa_batch_decode.py
+  h_65d95dfcbf63bf 1576-1581,1583
+tests/jit/test_xqa_sm90_spec_dec.py
+  h_65d95dfcbf63bf 60-78,113-126,230-258,261-262,271,282,286-287,290-307,309-310
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e0d0f44e05cf54acbb8ee141b716ac3f67689090",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
