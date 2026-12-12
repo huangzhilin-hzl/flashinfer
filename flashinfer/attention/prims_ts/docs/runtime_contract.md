@@ -29,10 +29,11 @@ not need a new plan.
 
 | Family | Workspace | Size query | Initialization |
 | --- | --- | --- | --- |
-| Context | None (no split reduction) | None | None |
-| Paged decode | Caller or plan-allocated byte arena | `get_prims_ts_batch_decode_workspace_size` | Control area must be zero before the first launch |
-| QToken-KV-block sparse | Caller arena passed to `plan()`: route metadata and decode scratch in disjoint regions | `get_q_token_kv_block_sparse_workspace_size` | The first eager `run()` initializes split-KV scratch |
-| Dense MLA | Split-KV scratch | `get_prims_ts_batch_mla_decode_workspace_size` | Not required |
+| Context | None for paged / dense / causal / SWA; optional caller arena for contiguous VC, Sage, or variable-window scratch | `get_prims_ts_batch_prefill_workspace_size` | Not required |
+| Paged decode | Caller or plan-allocated byte arena | `get_prims_ts_batch_decode_workspace_size`, `get_prims_ts_batch_decode_max_workspace_size` | Control area must be zero before the first launch |
+| QToken-KV-block sparse | Caller arena passed to `plan()`: route metadata and decode scratch in disjoint regions | `get_q_token_kv_block_sparse_workspace_size`, `get_q_token_kv_block_sparse_max_workspace_size` | Zero the buffer once for shared workspaces, or let the first eager `run()` zero the tail control area |
+| Block sparse | Optional caller or plan-allocated route + Sage scratch arena | `get_prims_ts_block_sparse_workspace_size` | Not required |
+| Dense MLA | Split-KV scratch | `get_prims_ts_batch_mla_decode_workspace_size`, `get_prims_ts_batch_mla_decode_max_workspace_size` | Not required |
 | Sparse MLA | Split-KV scratch | `get_prims_ts_sparse_mla_decode_workspace_size` (takes the `plan()` arguments) | Not required |
 
 A workspace is a contiguous `torch.int8` or `torch.uint8` CUDA tensor on the
@@ -48,9 +49,9 @@ The decode arena ([`decode/launch.py`](../variants/decode/launch.py)
 `make_decode_workspace_layout` / `bind_decode_workspace`, sections from
 [`common/workspace.py`](../common/workspace.py)) puts the split-KV partial
 outputs and their FP32 statistics at offset 0. The zero-at-rest control area
-(query offsets, sink slot, split-completion counters) is laid out last and
-anchored to the end of the buffer, whatever its size. Every section starts on a
-256-byte boundary.
+(query offsets, sink slot, split-completion counters, route-order counter) is
+laid out last with a fixed per-device counter reserve and anchored to the end of
+the buffer, whatever its size. Every section starts on a 256-byte boundary.
 
 ```mermaid
 flowchart LR
@@ -80,12 +81,15 @@ Initialization rules:
 - `BatchDecodePagedTSWrapper.plan()` zeroes the control area unless
   `initialize_workspace=False`, which hands that duty to the caller.
 - `batch_decode_with_paged_kv_cache` with a caller `workspace_buffer` does not
-  zero it. Zero it before the first launch, and again whenever a layout input
-  (including `batch_size`) changes, because section offsets can move while the
-  compiled callable is reused.
-- Plans for one device may share one buffer of at least the largest queried
-  size: zero the whole buffer once, bind the same full tensor (not slices) to
-  every plan, and plan and launch them on one stream.
+  zero it. Zero it before the first launch, and re-zero whenever you switch to
+  a smaller slice, a different buffer extent, or an incompatible attention
+  family (such as Context, Block-Sparse, or MLA) that may overwrite the tail
+  control area.
+- Decode and QToken plans for one device may share one unchanged full buffer of
+  at least the largest queried size (`get_prims_ts_batch_decode_max_workspace_size`
+  or `get_q_token_kv_block_sparse_max_workspace_size`): zero the whole buffer
+  once, pass the same full tensor (not slices) to every plan, and launch them
+  on one stream.
 
 ## `validate=False` obligations
 
@@ -132,6 +136,25 @@ only between completed launches or replays.
 4. Replanning invalidates graphs captured from the previous plan. Let earlier
    launches and replays finish before you replan.
 
+## Programmatic dependent launch
+
+Every planning and one-shot entry point takes `enable_pdl`, as does the
+VC-Attention preparation. It launches the PrimTS kernels of a run with
+programmatic dependent launch (PDL): a kernel may start while the grid ahead of
+it on the stream finishes, and it waits for that grid in-kernel before it reads
+memory an earlier grid may write, including device
+[global scale operands](#global-scale-operands). `None` (default) enables it on
+devices that support PDL; `False` keeps plain stream ordering. The flag is fixed
+when the plan is built (the CuTe DSL kernels compile it in), so wrappers take it
+in `plan()`; it changes neither kernel selection nor workspace sizes. Split FMHA
+decode launches (`BatchDecodePagedTSWrapper`, `batch_decode_with_paged_kv_cache`,
+`prepare_prims_ts_batch_decode_with_kv_cache`) whose reduction is fused into
+attention or runs across a cluster keep plain stream ordering, and the
+synchronous inspection of the block-sparse one-shot APIs is a plain launch. So
+is the MLA neutral-row writer that context parallelism (`cp_world > 1` with
+`zero_empty_rows`) runs before attention: stream order covers its reads, and
+the attention grid's entry wait covers its stores.
+
 ## Global scale operands
 
 Each global scale accepts either a positive finite Python number or a
@@ -162,7 +185,8 @@ use natural-exponential units; the conversion to base 2 is internal.
 - FP8 dequantization is composed by the caller: the effective QK scale is
   `attention_scale * q_scale * k_scale`, and the output scale includes
   `v_scale`. A GPU quantizer can write these products into the scale tensors;
-  attention reads them in stream order without a host readback.
+  attention reads them in stream order (under PDL, after its in-kernel wait)
+  without a host readback.
 - A captured graph keeps the float values and tensor addresses seen at
   capture. Update tensor contents in place before replay. Replacing a tensor or
   changing a Python float affects only later eager launches or new captures.
@@ -345,6 +369,18 @@ uses FlashInfer's persistent CuTe DSL object cache
   in process without disk persistence.
 - **In-process caches.** Occupancy probes run once per device and cluster
   size in each process. Sage scale preparation compiles in process only.
+- **C++ QToken metadata kernel (`flashinfer-jit-cache` AOT).** Unlike the
+  CuTe DSL attention kernels above, the C++ QToken-KV-block-sparse metadata
+  module (`prims_ts_q_token_kv_block_sparse_metadata_head_aware`,
+  [`flashinfer/jit/q_token_kv_block_sparse_metadata.py`](../../../jit/q_token_kv_block_sparse_metadata.py))
+  uses `JitSpecNvcc` and is registered in [`flashinfer/aot.py`](../../../aot.py)
+  for `sm100`, `sm103`, and `sm107` (`sm100a`/`sm103a` provider wheels on
+  CUDA 12.9/13.0, plus `sm107a` on CUDA 13.4+). With a matching
+  `flashinfer-jit-cache` wheel installed, it loads the precompiled `.so`
+  directly (including under `FLASHINFER_DISABLE_JIT=1`), unwrapping
+  heterogeneous AOT proxies once at plan time for the target device. Without a
+  matching AOT wheel, `JitSpecNvcc` builds and caches it under
+  `FLASHINFER_JIT_DIR` (opt into DWARF lineinfo via `FLASHINFER_JIT_LINEINFO=1`).
 
 Print the resolved `cached_ops` directory with:
 
