@@ -1,0 +1,69 @@
+csrc/sparse_mla_sm120/attention_resolve.cu
+  s_f46a6987eb8294::t_f97c561adc13c6 202-203,221,227
+csrc/sparse_mla_sm120/prefill_dispatch.cu
+  s_f46a6987eb8294::t_2f6c51e285b4de 128
+flashinfer/mla/_batch_mla/_backends/trtllm_gen_backend.py
+  s_f46a6987eb8294::t_64a6506bb62ff6 722-729,731-735,745,750-789,791,793,801,804,808-811,1016-1029,1038,1049
+flashinfer/mla/_core.py
+  s_38c0761970a6b0::t_f896a3eee47a5b 6521
+flashinfer/mla/_sparse_mla_sm120/_api.py
+  s_f46a6987eb8294::t_203e2bfcd60f2c 44-47
+flashinfer/mla/_sparse_mla_sm120/_policy.py
+  s_f46a6987eb8294::t_644787f9f92bc0 648
+include/flashinfer/attention/sparse_mla_sm120/execution/attention_params.cuh
+  s_f46a6987eb8294::t_23ffa5801cb5a9 34
+include/flashinfer/attention/sparse_mla_sm120/execution/attention_plan.h
+  s_f46a6987eb8294::t_6162d3353b2751 50-61,65-81,92-96
+include/flashinfer/attention/sparse_mla_sm120/execution/prefill_launch.cuh
+  s_f46a6987eb8294::t_cbb2ae0bf2e84f 33-39,95-98,143-144,153-158,182-187,219-224,338-343,345-351,364-369,371-377
+include/flashinfer/attention/sparse_mla_sm120/kernels/cute_prefill/prefill_fp8.cuh
+  s_f46a6987eb8294::t_2a7f781f452eb2 49-50,693-694,704,707,711-712,717,720,726,745-746,766-770
+include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh
+  s_f46a6987eb8294::t_0245ef88f638d3 33-38,83-89,92-93,97-105,275,277-278,281,284-285,772,776-777,781-808,822-824,859,872,877,885
+include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_sg.cuh
+  s_f46a6987eb8294::t_b93a3795e96f60 68-70,124-127,163,166,169,393,468-487,523,527,571-575,577-578,581-584,720,729,733,1065-1084,1135,1139,1152
+include/flashinfer/trtllm/fmha/fmhaKernels.cuh
+  s_38c0761970a6b0::t_edf47aeccfe26e 1045-1063,1067-1068,1085-1087,1105-1112
+tests/attention/test_sparse_mla_sm120_policy.py
+  s_00dae23c1baa6f::t_36e640417c4baa 90-91,100,768,784-797
+tests/attention/test_sparse_mla_sm120_precision.py
+  s_00dae23c1baa6f::t_39d99ed6e1548f 173-176,178-192
+tests/attention/test_sparse_mla_sm120_runtime_heads_prefill.py
+  s_f46a6987eb8294::t_12958a9b382584 1-497
+tests/attention/test_trtllm_gen_mla.py
+  s_f46a6987eb8294::t_24ecb424302cab 1220-1449
+tests/cpu/attention/test_sparse_mla_non_pow2_heads.py
+  s_f46a6987eb8294::t_8e309497dfc888 1-492
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bfacae1bc8f37e6573c16bcf3f55a63522dcd124",
+  "prompts": {},
+  "sessions": {
+    "s_00dae23c1baa6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-bb22-7b52-8230-eed52b328dd1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_38c0761970a6b0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a273b0-777b-7100-b35c-4939702f01ff",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_f46a6987eb8294": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-b3b3-7eb0-84cb-314362ef9456",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
