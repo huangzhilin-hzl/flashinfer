@@ -358,6 +358,291 @@ def test_trtllm_gen_runner_internal_head_padding_ragged_and_top_k_lens() -> None
     assert torch.equal(out, expected_out)
 
 
+def test_trtllm_gen_runner_cache_key_extras_handles_1d_tensor_and_list_sinks() -> None:
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    query = torch.randn((2, 1, 96, 576), dtype=torch.bfloat16)
+    block_tables = torch.zeros((2, 1, 128), dtype=torch.int32)
+    seq_lens = torch.full((2,), 128, dtype=torch.int32)
+    out = torch.empty((2, 1, 96, 512), dtype=torch.bfloat16)
+    inputs = [query, block_tables, seq_lens, out]
+
+    runner_none = _make_mock_trtllm_runner(
+        native_run=lambda *a: None, kv_cache=kv_cache, sinks=None
+    )
+    runner_tensor = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=kv_cache,
+        sinks=torch.randn(96, dtype=torch.float32),
+    )
+    runner_list = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=kv_cache,
+        sinks=[torch.randn(96, dtype=torch.float32)],
+    )
+
+    key_none = runner_none.get_cache_key_extras(inputs)
+    key_tensor = runner_tensor.get_cache_key_extras(inputs)
+    key_list = runner_list.get_cache_key_extras(inputs)
+
+    # sinks_key is at index 14; 1D tensor must hash in O(1) as ((96,), float32),
+    # not iterate element-by-element across 96 scalar entries.
+    assert key_none[14] is None
+    assert key_tensor[14] == ((96,), torch.float32)
+    assert key_list[14] == (((96,), torch.float32),)
+    assert len({key_none, key_tensor, key_list}) == 3
+
+
+def test_trtllm_gen_runner_reuses_workspace_counter_buffer_on_cuda(monkeypatch) -> None:
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+
+    ws_calls = []
+    shared_counter = torch.zeros(
+        get_trtllm_gen_multi_ctas_kv_counter_bytes(4, 96, 148), dtype=torch.uint8
+    )
+
+    def fake_ws_counter(workspace, batch_size, num_qo_heads, sm_count, device):
+        ws_calls.append((id(workspace), batch_size, num_qo_heads, sm_count))
+        return shared_counter
+
+    monkeypatch.setattr(
+        trtllm_mod, "_get_trtllm_gen_workspace_counter_buffer", fake_ws_counter
+    )
+
+    class _FakeCudaDevice:
+        type = "cuda"
+
+    class _FakeQueryProxy:
+        """Minimal query wrapper reporting device.type == 'cuda' on CPU hosts."""
+
+        def __init__(self, tensor: torch.Tensor):
+            self._t = tensor
+            self.device = _FakeCudaDevice()
+
+        def __getattr__(self, name):
+            return getattr(self._t, name)
+
+        def flatten(self, start_dim=0, end_dim=-1):
+            return self._t.flatten(start_dim, end_dim)
+
+    workspace = torch.zeros(1024, dtype=torch.uint8)
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    seen_counters = []
+
+    def make_runner():
+        r = _make_mock_trtllm_runner(
+            native_run=lambda *args: seen_counters.append(args[6]),
+            kv_cache=kv_cache,
+            sm_count=148,
+        )
+        r._workspace_buffer = workspace
+        return r
+
+    q_real = torch.randn((4, 1, 70, 576), dtype=torch.bfloat16)
+    block_tables = torch.zeros((4, 1, 128), dtype=torch.int32)
+    seq_lens = torch.full((4,), 128, dtype=torch.int32)
+    out = torch.empty((4, 1, 70, 512), dtype=torch.bfloat16)
+    undersized_caller = torch.zeros(
+        get_trtllm_gen_multi_ctas_kv_counter_bytes(4, 70, 148), dtype=torch.uint8
+    )
+
+    # Two distinct functional runner instances sharing one workspace (as in
+    # trtllm_batch_decode_with_kv_cache_mla) must both reuse the workspace counter.
+    make_runner().forward([_FakeQueryProxy(q_real), block_tables, seq_lens, out])
+    make_runner().forward(
+        [_FakeQueryProxy(q_real), block_tables, seq_lens, out],
+        multi_ctas_kv_counter_buffer=undersized_caller,
+    )
+    assert len(ws_calls) == 2
+    assert ws_calls == [(id(workspace), 4, 96, 148), (id(workspace), 4, 96, 148)]
+    assert seen_counters[0] is shared_counter
+    assert seen_counters[1] is shared_counter
+
+
+def test_trtllm_gen_runner_internal_head_padding_noncontiguous_out_and_empty_batch() -> (
+    None
+):
+    def fake_native_run(*args):
+        out_exec = args[0]
+        lse_exec = args[28]
+        if out_exec.numel() > 0:
+            out_exec.copy_(
+                torch.arange(out_exec.shape[-2], dtype=torch.bfloat16)
+                .view(1, 1, out_exec.shape[-2], 1)
+                .expand_as(out_exec)
+            )
+        if lse_exec is not None and lse_exec.numel() > 0:
+            lse_exec.copy_(
+                torch.arange(lse_exec.shape[-1], dtype=torch.float32)
+                .view(1, lse_exec.shape[-1])
+                .expand_as(lse_exec)
+            )
+
+    num_heads = 70
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    # Non-contiguous out view (sliced out of a wider buffer) and 3D-backed lse view.
+    out_backing = torch.full((2, 2, num_heads + 4, 512), -99.0, dtype=torch.bfloat16)
+    out = out_backing[:, :, :num_heads, :]
+    assert not out.is_contiguous()
+    lse_3d = torch.full((2, 2, num_heads), -99.0, dtype=torch.float32)
+    lse_2d = lse_3d.view(4, num_heads)
+    runner = _make_mock_trtllm_runner(
+        native_run=fake_native_run,
+        kv_cache=kv_cache,
+        return_lse=True,
+        lse=lse_2d,
+    )
+    query = torch.randn((2, 2, num_heads, 576), dtype=torch.bfloat16)
+    block_tables = torch.zeros((2, 2, 128), dtype=torch.int32)
+    seq_lens = torch.full((2,), 128, dtype=torch.int32)
+
+    ret = runner.forward([query, block_tables, seq_lens, out])
+    assert ret is out
+    expected_out = (
+        torch.arange(num_heads, dtype=torch.bfloat16)
+        .view(1, 1, num_heads, 1)
+        .expand_as(out)
+    )
+    assert torch.equal(out, expected_out)
+    # Untouched sentinel columns in backing buffer must stay intact.
+    assert torch.equal(
+        out_backing[:, :, num_heads:, :],
+        torch.full((2, 2, 4, 512), -99.0, dtype=torch.bfloat16),
+    )
+    expected_lse = (
+        torch.arange(num_heads, dtype=torch.float32)
+        .view(1, 1, num_heads)
+        .expand_as(lse_3d)
+    )
+    assert torch.equal(lse_3d, expected_lse)
+
+    # Empty batch (batch_size == 0) with padded head count must not crash.
+    empty_q = torch.empty((0, 1, num_heads, 576), dtype=torch.bfloat16)
+    empty_bt = torch.empty((0, 1, 128), dtype=torch.int32)
+    empty_sl = torch.empty((0,), dtype=torch.int32)
+    empty_out = torch.empty((0, 1, num_heads, 512), dtype=torch.bfloat16)
+    empty_runner = _make_mock_trtllm_runner(
+        native_run=fake_native_run, kv_cache=kv_cache, return_lse=False
+    )
+    assert (
+        empty_runner.forward([empty_q, empty_bt, empty_sl, empty_out]).shape
+        == empty_out.shape
+    )
+
+
+def test_sm120_dsv4_functional_api_accepts_runtime_heads_for_fp8_only(
+    monkeypatch,
+) -> None:
+    import flashinfer.mla._core as mla_core
+
+    forwarded = []
+
+    def fake_sm120(**kwargs):
+        forwarded.append((kwargs["query"].shape, kwargs["kv_cache_format"]))
+        q = kwargs["query"]
+        return torch.zeros(
+            (q.shape[0], q.shape[1], q.shape[2], 512), dtype=torch.bfloat16
+        )
+
+    monkeypatch.setattr(mla_core, "_trtllm_batch_decode_sparse_mla_sm120", fake_sm120)
+
+    ws = torch.empty(1024, dtype=torch.uint8)
+    swa_idx = torch.zeros((4, 128), dtype=torch.int32)
+    swa_lens = torch.full((4,), 128, dtype=torch.int32)
+
+    for kv_fmt, row_bytes in (
+        ("fp8", 584),
+        ("fp8_dsv41", 528),
+        ("fp8_dsv41_inline", 528),
+    ):
+        kv = torch.zeros((2, 64, 1, row_bytes), dtype=torch.uint8)
+        for heads in (1, 3, 24, 48, 96, 127):
+            q = torch.randn((4, heads, 512), dtype=torch.bfloat16)
+            out = mla_core._trtllm_batch_decode_sparse_mla_dsv4_sm120(
+                query=q,
+                swa_kv_cache=kv,
+                workspace_buffer=ws,
+                sparse_indices=swa_idx,
+                compressed_kv_cache=None,
+                swa_topk_lens=swa_lens,
+                extra_sparse_indices=None,
+                extra_sparse_topk_lens=None,
+                out=None,
+                bmm1_scale=512**-0.5,
+                bmm2_scale=1.0,
+                lse_scale=1.0,
+                sinks=None,
+                kv_layout="NHD",
+                kv_cache_format=kv_fmt,
+                backend="sparse",
+            )
+            assert out.shape == (4, heads, 512)
+    assert len(forwarded) == 18
+
+    # Heads outside 1..128 are rejected for FP8.
+    fp8_kv = torch.zeros((2, 64, 1, 584), dtype=torch.uint8)
+    for bad_heads in (0, 129):
+        with pytest.raises(ValueError, match=r"1 <= num_heads <= 128"):
+            mla_core._trtllm_batch_decode_sparse_mla_dsv4_sm120(
+                query=torch.randn((4, bad_heads, 512), dtype=torch.bfloat16),
+                swa_kv_cache=fp8_kv,
+                workspace_buffer=ws,
+                sparse_indices=swa_idx,
+                compressed_kv_cache=None,
+                swa_topk_lens=swa_lens,
+                extra_sparse_indices=None,
+                extra_sparse_topk_lens=None,
+                out=None,
+                bmm1_scale=512**-0.5,
+                bmm2_scale=1.0,
+                lse_scale=1.0,
+                sinks=None,
+                kv_layout="NHD",
+                kv_cache_format="fp8",
+                backend="sparse",
+            )
+
+    # NVFP4 still rejects non-{16,32,64,128} and preserves its H=8 diagnostic.
+    nvfp4_kv = torch.zeros((2, 64, 1, 384), dtype=torch.uint8)
+    with pytest.raises(ValueError, match="NVFP4 sparse MLA does not yet support 8"):
+        mla_core._trtllm_batch_decode_sparse_mla_dsv4_sm120(
+            query=torch.randn((4, 8, 512), dtype=torch.bfloat16),
+            swa_kv_cache=nvfp4_kv,
+            workspace_buffer=ws,
+            sparse_indices=swa_idx,
+            compressed_kv_cache=None,
+            swa_topk_lens=swa_lens,
+            extra_sparse_indices=None,
+            extra_sparse_topk_lens=None,
+            out=None,
+            bmm1_scale=512**-0.5,
+            bmm2_scale=1.0,
+            lse_scale=1.0,
+            sinks=None,
+            kv_layout="NHD",
+            kv_cache_format="nvfp4",
+            backend="sparse",
+        )
+    with pytest.raises(ValueError, match="NVFP4 sparse MLA"):
+        mla_core._trtllm_batch_decode_sparse_mla_dsv4_sm120(
+            query=torch.randn((4, 96, 512), dtype=torch.bfloat16),
+            swa_kv_cache=nvfp4_kv,
+            workspace_buffer=ws,
+            sparse_indices=swa_idx,
+            compressed_kv_cache=None,
+            swa_topk_lens=swa_lens,
+            extra_sparse_indices=None,
+            extra_sparse_topk_lens=None,
+            out=None,
+            bmm1_scale=512**-0.5,
+            bmm2_scale=1.0,
+            lse_scale=1.0,
+            sinks=None,
+            kv_layout="NHD",
+            kv_cache_format="nvfp4",
+            backend="sparse",
+        )
+
+
 # ── Track B: SM120 Sparse MLA FP8 Prefill Runtime-H Policy ──────────────────
 
 

@@ -779,39 +779,24 @@ __device__ __forceinline__ void prefill_mg_impl(
       float il0, il1;
       if (cold.attn_sink != nullptr) {
         if ((DEDICATED && STATIC_VALID_HPB >= 8) || gid < valid_h) {
-          int h0 = g_h_start + gid;
-          float s0 = __ldg(cold.attn_sink + h0) * LOG2E;
-          float m0 = sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid];
-          float l0 = sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid];
-          float weight0 = exp2f(-fabsf(s0 - m0));
-          float numerator0 = s0 > m0 ? weight0 : 1.f;
-          float d0 = s0 > m0 ? l0 * weight0 + 1.f : l0 + weight0;
-          il0 = l0 > 0.f ? numerator0 / d0 : 0.f;
+          float s0 = __ldg(cold.attn_sink + g_h_start + gid) * LOG2E;
+          il0 = prefill_sink_inv_denom(sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid],
+                                       sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid], s0);
         } else {
           il0 = 0.f;
         }
         if constexpr (DEDICATED) {
           if constexpr (STATIC_VALID_HPB > 8) {
-            int h1 = g_h_start + gid + 8;
-            float s1 = __ldg(cold.attn_sink + h1) * LOG2E;
-            float m1 = sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid + 8];
-            float l1 = sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8];
-            float weight1 = exp2f(-fabsf(s1 - m1));
-            float numerator1 = s1 > m1 ? weight1 : 1.f;
-            float d1 = s1 > m1 ? l1 * weight1 + 1.f : l1 + weight1;
-            il1 = l1 > 0.f ? numerator1 / d1 : 0.f;
+            float s1 = __ldg(cold.attn_sink + g_h_start + gid + 8) * LOG2E;
+            il1 = prefill_sink_inv_denom(sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid + 8],
+                                         sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8], s1);
           } else {
             il1 = 0.f;
           }
         } else if (gid + 8 < valid_h) {
-          int h1 = g_h_start + gid + 8;
-          float s1 = __ldg(cold.attn_sink + h1) * LOG2E;
-          float m1 = sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid + 8];
-          float l1 = sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8];
-          float weight1 = exp2f(-fabsf(s1 - m1));
-          float numerator1 = s1 > m1 ? weight1 : 1.f;
-          float d1 = s1 > m1 ? l1 * weight1 + 1.f : l1 + weight1;
-          il1 = l1 > 0.f ? numerator1 / d1 : 0.f;
+          float s1 = __ldg(cold.attn_sink + g_h_start + gid + 8) * LOG2E;
+          il1 = prefill_sink_inv_denom(sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid + 8],
+                                       sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8], s1);
         } else {
           il1 = 0.f;
         }

@@ -890,7 +890,7 @@ class _SparseMLAPagedAttentionRunner:
     compute_precision : {"default", "fp8", "bf16", "nvfp4"}
         Fixed for this Wrapper. Default retains the legacy family/shape hybrid
         and DSV4 NVFP4 cache routes. Explicit DSV4.1 FP8 uses decode where eligible
-        (T<=64, H=1..128), otherwise the existing FP8 prefill (H=8/16/32/64,
+        (T<=64, H=1..128), otherwise FP8 prefill (H=1..128,
         main topk multiple of 64). Without a matching DSV4.1 profile the
         explicit-precision decode-first policy uses CPB=1, isolated from legacy
         calibration; DSV4.1 default precision instead uses the C++ CPB heuristic

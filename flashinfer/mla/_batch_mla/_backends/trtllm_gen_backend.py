@@ -17,6 +17,7 @@ from flashinfer.jit import gen_trtllm_gen_fmha_module, setup_cubin_loader
 from flashinfer.utils import (
     _check_block_tables_shape,
     _get_trtllm_gen_multi_ctas_kv_counter_buffer,
+    _get_trtllm_gen_workspace_counter_buffer,
     check_shape_dtype_device,
     device_support_pdl,
     get_compute_capability,
@@ -102,7 +103,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
     _is_planned: bool
     kv_cache: torch.Tensor
     _qk_nope_head_dim: int
-    sinks: Optional[List[torch.Tensor]]
+    sinks: Optional[Union[List[torch.Tensor], torch.Tensor]]
     skip_softmax_threshold_scale_factor: Optional[float]
     _is_var_seq: bool
     return_lse: bool
@@ -608,7 +609,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         sparse_mla_top_k: int,
         bmm1_scale,
         bmm2_scale,
-        sinks: Optional[List[torch.Tensor]],
+        sinks: Optional[Union[List[torch.Tensor], torch.Tensor]],
         skip_softmax_threshold_scale_factor: Optional[float],
         enable_pdl: bool,
         is_var_seq: bool,
@@ -733,20 +734,35 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             and counter_buffer.numel() * counter_buffer.element_size()
             < required_counter_bytes
         ):
-            counter_buffer = self._multi_ctas_kv_counter_buffer
-            counter_buffer_bytes = (
-                0
-                if counter_buffer is None
-                else counter_buffer.numel() * counter_buffer.element_size()
-            )
-            if counter_buffer is None or counter_buffer_bytes < required_counter_bytes:
-                counter_buffer = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
+            if query.device.type == "cuda":
+                # Functional calls construct a fresh runner per invocation; store
+                # zero-once counters on the caller's workspace so repeated calls
+                # and CUDA graphs avoid per-call allocation and memset.
+                counter_buffer = _get_trtllm_gen_workspace_counter_buffer(
+                    self._workspace_buffer,
                     batch_size,
                     padded_heads,
                     self._sm_count,
                     query.device,
                 )
-                self._multi_ctas_kv_counter_buffer = counter_buffer
+            else:
+                counter_buffer = self._multi_ctas_kv_counter_buffer
+                counter_buffer_bytes = (
+                    0
+                    if counter_buffer is None
+                    else counter_buffer.numel() * counter_buffer.element_size()
+                )
+                if (
+                    counter_buffer is None
+                    or counter_buffer_bytes < required_counter_bytes
+                ):
+                    counter_buffer = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
+                        batch_size,
+                        padded_heads,
+                        self._sm_count,
+                        query.device,
+                    )
+                    self._multi_ctas_kv_counter_buffer = counter_buffer
 
         if needs_head_pad:
             query_exec = torch.zeros(
@@ -906,11 +922,13 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             return ("planned", self._planned_tuning_key)
 
         q, _, _, out = inputs[:4]
-        sinks_key = (
-            None
-            if self.sinks is None
-            else tuple((tuple(t.shape), t.dtype) for t in self.sinks)
-        )
+        sinks_key: Optional[tuple]
+        if self.sinks is None:
+            sinks_key = None
+        elif isinstance(self.sinks, torch.Tensor):
+            sinks_key = (tuple(self.sinks.shape), self.sinks.dtype)
+        else:
+            sinks_key = tuple((tuple(t.shape), t.dtype) for t in self.sinks)
         return (
             q.dtype,
             self.kv_cache.dtype,

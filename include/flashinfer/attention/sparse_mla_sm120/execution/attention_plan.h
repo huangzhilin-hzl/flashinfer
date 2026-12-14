@@ -199,6 +199,21 @@ struct ExecutionPlan {
   AttentionMetadata metadata{};
 };
 
+// Shared predicate for DSV4_1 / DSV4_1_INLINE CuTe FP8 prefill dispatch so the
+// host resolver reports the same shared-memory/thread/head-block geometry that
+// dispatch_prefill launches.
+inline bool uses_dsv41_cute_prefill(const AttentionMetadata& m, const ExecutionPlan& plan) {
+  const auto mt = static_cast<ModelType>(m.model);
+  return is_dsv41(mt) && !m.extra_fp4 &&
+         (m.heads % 32 == 0 || plan.implementation == Implementation::Dsv4Fp8Decode) &&
+         plan.numeric == NumericRoute::FP8 &&
+         (mt == ModelType::DSV4_1 ||
+          (m.page_stride_bytes % m.row_stride_bytes == 0 &&
+           (!m.extra_topk || m.extra_page_stride_bytes % m.extra_row_stride_bytes == 0))) &&
+         m.indices_stride == size_t(m.topk) &&
+         (!m.extra_topk || m.extra_indices_stride == size_t(m.extra_topk));
+}
+
 // QkBF16PvFP8 as a request permits that route; the resolver may still select FP8.
 void set_fp8_decode_resources(ExecutionPlan& plan);
 void set_fp8_prefill_resources(ExecutionPlan& plan);

@@ -1413,9 +1413,14 @@ def _trtllm_batch_decode_sparse_mla_dsv4_sm120(
                 f"backend='cake' SM120 DSv4 NVFP4 sparse MLA supports {cake_heads} "
                 f"query heads, got {num_heads}"
             )
-    elif num_heads not in (8, 16, 32, 64, 128):
+    elif kv_cache_format == "nvfp4" and num_heads not in (8, 16, 32, 64, 128):
         raise ValueError(
-            "Expected 8, 16, 32, 64, or 128 query heads for SM120 DSv4 "
+            "Expected 16, 32, 64, or 128 query heads for SM120 DSv4 "
+            f"NVFP4 sparse MLA, got {num_heads}"
+        )
+    elif not (1 <= num_heads <= 128):
+        raise ValueError(
+            "Expected 1 <= num_heads <= 128 query heads for SM120 DSv4 "
             f"sparse MLA, got {num_heads}"
         )
     if swa_topk_lens is None:

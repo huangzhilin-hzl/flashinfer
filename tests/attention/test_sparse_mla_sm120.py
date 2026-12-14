@@ -4773,7 +4773,8 @@ _ENVELOPE_PROBES = [
     ("mg", 1, 64, 192, 64, False),
     ("mg", 1, 64, 384, 64, False),  # runtime topk: between the old pins
     ("mg", 1, 64, 100, 64, False),  # ragged topk (not a whole tile)
-    ("mg", 1, 17, 128, 64, False),  # dsv4 H off boundary
+    ("mg", 1, 17, 128, 64, False),  # runtime H in 1..128 is served by MG
+    ("mg", 1, 129, 128, 64, False),  # H above 128 max head cap
     ("mg", 1, 64, 512, 32, False),  # runtime DSV4 page
     ("mg", 1, 64, 512, 64, True),  # dual-cache must use MG_DUAL
     # PREFILL_MG_DUAL: DSV4 only, any whole-tile topk, extra cache present.
@@ -4793,11 +4794,12 @@ _ENVELOPE_PROBES = [
     ("swapab", 3, 32, 2176, 64, False),  # H below swapAB
     ("swapab", 3, 64, 2048, 64, False),  # runtime topk: 2048 is served too
     ("mg_dual", 3, 32, 128, 64, True),  # dual is DSV4-only
-    # DOTS3_SWA: SG-only, H in {8,16,32,64}, whole-tile topk >= 513.
+    # DOTS3_SWA: SG-only, H in 1..128, whole-tile topk >= 513.
     ("sg", 4, 8, 576, 64, False),
     ("sg", 4, 64, 576, 64, False),
     ("sg", 4, 64, 640, 64, False),  # runtime topk: wider than 576 is served
-    ("sg", 4, 128, 576, 64, False),  # H above the DOTS3_SWA SG set
+    ("sg", 4, 128, 576, 64, False),  # runtime H in 1..128 is served by SG
+    ("sg", 4, 129, 576, 64, False),  # H above 128 max head cap
     ("sg", 4, 64, 512, 64, False),  # below the 513 sliding-window floor
     ("sg", 4, 64, 576, 32, False),  # pbs mismatch
     ("mg", 4, 32, 576, 64, False),  # DOTS3_SWA is SG-only (no MG)

@@ -80,6 +80,8 @@ void prefill_resources(ExecutionPlan& p) {
                                 kernels::dsv41_fp8::Dsv41MixedCachePrefillResources>;
         p.block_threads = MixedResources::BLOCK_THREADS;
         p.shared_bytes = MixedResources::SHARED_BYTES;
+      } else if (uses_dsv41_cute_prefill(p.metadata, p)) {
+        set_fp8_prefill_resources(p);
       }
     } else if constexpr (MT != ModelType::DOTS3_SWA) {
       if (p.implementation == Implementation::SwapAB) {
@@ -204,7 +206,7 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
     if (m.variant == 1) {
       TVM_FFI_ICHECK(!dual || is_dsv41(mt)) << "unsupported SG dual cache";
       p.implementation = m.extra_fp4 ? Implementation::MixedCache : Implementation::SG;
-      p.head_blocks = (m.heads + 15) / 16;
+      p.head_blocks = uses_dsv41_cute_prefill(m, p) ? (m.heads + 31) / 32 : (m.heads + 15) / 16;
     } else if (m.variant == 4) {
       TVM_FFI_ICHECK(!dual) << "unsupported sparse-MLA swapAB metadata";
       p.implementation = Implementation::SwapAB;

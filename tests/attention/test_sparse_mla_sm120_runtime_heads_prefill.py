@@ -495,3 +495,410 @@ def test_sm120_compiled_candidates_report_runtime_heads_prefill() -> None:
     assert 4 in set(module.candidates(0, 64, 2048, 64, False, 64, "default"))
     assert 4 in set(module.candidates(0, 128, 2048, 64, False, 64, "default"))
     assert 4 not in set(module.candidates(0, 96, 2048, 64, False, 64, "default"))
+
+
+@pytest.mark.parametrize("heads", [13, 24, 48, 96])
+@pytest.mark.parametrize("full_tile", [False, True])
+def test_sm120_fp8_prefill_runtime_heads_dsv4_dual_extra_page2(
+    heads: int, full_tile: bool
+) -> None:
+    """Exercises DSV4 dual MG with extra_page_block_size=2 (USE_WFP8_ROW_XOR=true)."""
+    torch.manual_seed(1300 + heads + int(full_tile))
+    device = torch.device("cuda")
+    num_tokens, topk, extra_topk = 65, 128, 128
+    d_qk, d_v = 512, 512
+    main_pbs, extra_pbs = 64, 2
+    num_main_blocks, num_extra_blocks = 8, 256
+    s_main = num_main_blocks * main_pbs
+    s_extra = num_extra_blocks * extra_pbs
+
+    main_bf16 = (
+        torch.randn(
+            num_main_blocks, main_pbs, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    extra_bf16 = (
+        torch.randn(
+            num_extra_blocks, extra_pbs, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    main_cache = quantize_kv_dsv4(main_bf16)
+    extra_cache = quantize_kv_dsv4(extra_bf16)
+    main_deq = dequantize_kv_dsv4(main_cache)
+    extra_deq = dequantize_kv_dsv4(extra_cache)
+
+    q = (
+        torch.randn(num_tokens, heads, d_qk, device=device, dtype=torch.bfloat16) / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_main, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    extra_indices = torch.randint(
+        0, s_extra, (num_tokens, extra_topk), device=device, dtype=torch.int32
+    )
+    lengths = (
+        None
+        if full_tile
+        else torch.randint(0, topk + 1, (num_tokens,), device=device, dtype=torch.int32)
+    )
+    extra_lengths = (
+        None
+        if full_tile
+        else torch.randint(
+            0, extra_topk + 1, (num_tokens,), device=device, dtype=torch.int32
+        )
+    )
+    if lengths is not None and extra_lengths is not None:
+        lengths[0] = 0
+        extra_lengths[0] = 0
+    sink = torch.randn(heads, device=device, dtype=torch.float32) * 0.5
+    sm_scale = d_qk**-0.5
+
+    ref_main_idx = (
+        indices
+        if lengths is None
+        else indices.masked_fill(
+            torch.arange(topk, device=device)[None, :] >= lengths[:, None], -1
+        )
+    )
+    ref_extra_idx = (
+        extra_indices
+        if extra_lengths is None
+        else extra_indices.masked_fill(
+            torch.arange(extra_topk, device=device)[None, :] >= extra_lengths[:, None],
+            -1,
+        )
+    )
+    combined_kv = torch.cat(
+        [main_deq.reshape(-1, d_qk), extra_deq.reshape(-1, d_qk)], dim=0
+    ).reshape(-1, 1, 1, d_qk)
+    combined_idx = torch.cat(
+        [
+            ref_main_idx,
+            torch.where(ref_extra_idx >= 0, ref_extra_idx + s_main, -1),
+        ],
+        dim=-1,
+    )
+    ref_out, ref_lse = _ref_sparse_attn(
+        q, combined_kv, combined_idx, sm_scale, d_v, attn_sink=sink
+    )
+
+    wrapper = SparseMLASm120Wrapper(d_v=d_v)
+    out = torch.empty((num_tokens, heads, d_v), device=device, dtype=torch.bfloat16)
+    lse = wrapper.run(
+        q,
+        main_cache,
+        indices,
+        out,
+        sm_scale,
+        topk_length=lengths,
+        attn_sink=sink,
+        extra_kv_cache=extra_cache,
+        extra_indices=extra_indices,
+        extra_topk_length=extra_lengths,
+        return_lse=True,
+    )
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(lse, ref_lse, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize(
+    "family,heads,topk",
+    [
+        # SG runtime-H (validates prefill_sink_inv_denom +inf/-inf fix in prefill_sg.cuh)
+        ("dsv3_2", 3, 128),
+        ("dsv4_1", 13, 128),
+        ("dots3_swa", 3, 576),
+        # MG runtime-H
+        ("dsv4", 24, 128),
+        # CuTe FP8 prefill (partial & full 32-head tiles)
+        ("glm53_nope", 13, 128),
+        ("dsv4_1", 96, 128),
+    ],
+)
+def test_sm120_fp8_prefill_runtime_heads_extreme_sinks_and_empty_rows(
+    family: str, heads: int, topk: int
+) -> None:
+    """Verify +inf/-inf/finite sinks on both active and empty rows produce no NaN."""
+    torch.manual_seed(1500 + heads + topk)
+    device = torch.device("cuda")
+    num_tokens, page_size = 65, 64
+    num_blocks = max(6, (topk * 2 + page_size - 1) // page_size)
+    s_kv = num_blocks * page_size
+
+    if family == "dsv3_2":
+        d_qk, d_v = 576, 512
+        kv_cache = quantize_kv_dsv3_2(
+            (
+                torch.randn(
+                    num_blocks, page_size, 1, d_qk, device=device, dtype=torch.bfloat16
+                )
+                / 10.0
+            ).clamp(-1, 1)
+        )
+        kv_dequant = dequantize_kv_dsv3_2(kv_cache)
+        wrapper = SparseMLASm120Wrapper(d_v=d_v)
+    elif family == "dsv4":
+        d_qk, d_v = 512, 512
+        kv_cache = quantize_kv_dsv4(
+            (
+                torch.randn(
+                    num_blocks, page_size, 1, d_qk, device=device, dtype=torch.bfloat16
+                )
+                / 10.0
+            ).clamp(-1, 1)
+        )
+        kv_dequant = dequantize_kv_dsv4(kv_cache)
+        wrapper = SparseMLASm120Wrapper(d_v=d_v)
+    elif family == "dots3_swa":
+        d_qk, d_v = 1088, 1024
+        kv_cache = quantize_kv_dots3_swa(
+            (
+                torch.randn(
+                    num_blocks, page_size, 1, d_qk, device=device, dtype=torch.bfloat16
+                )
+                / 10.0
+            ).clamp(-1, 1)
+        )
+        kv_dequant = dequantize_kv_dots3_swa(kv_cache)
+        wrapper = SparseMLASm120Wrapper(d_v=d_v)
+    elif family == "glm53_nope":
+        d_qk, d_v = 512, 512
+        packed = quantize_kv_glm53_nope(
+            (
+                torch.randn(
+                    num_blocks, page_size, 1, d_qk, device=device, dtype=torch.bfloat16
+                )
+                / 10.0
+            ).clamp(-1, 1)
+        )
+        kv_cache = packed[..., :528].contiguous()
+        kv_dequant = dequantize_kv_dsv3_2(packed)[..., :512]
+        wrapper = SparseMLASm120Wrapper(d_v=d_v, kv_scale_format="arbitrary_fp32")
+    else:  # dsv4_1
+        d_qk, d_v = 512, 512
+        kv_cache = quantize_kv_dsv4_1(
+            (
+                torch.randn(
+                    num_blocks, page_size, 1, d_qk, device=device, dtype=torch.bfloat16
+                )
+                / 10.0
+            ).clamp(-1, 1)
+        )
+        kv_dequant = dequantize_kv_dsv4_1(kv_cache)
+        wrapper = SparseMLASm120Wrapper(
+            d_v=d_v, kv_scale_format="ue8m0_g32", compute_precision="fp8"
+        )
+
+    q = (
+        torch.randn(num_tokens, heads, d_qk, device=device, dtype=torch.bfloat16) / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    lengths = torch.full((num_tokens,), topk, device=device, dtype=torch.int32)
+    lengths[0] = 0
+    lengths[1] = 0
+    sink = torch.zeros(heads, device=device, dtype=torch.float32)
+    sink[0] = float("inf")
+    sink[1] = float("-inf")
+    if heads > 2:
+        sink[2:] = 0.75
+    sm_scale = d_qk**-0.5
+
+    out = torch.empty((num_tokens, heads, d_v), device=device, dtype=torch.bfloat16)
+    lse = wrapper.run(
+        q,
+        kv_cache,
+        indices,
+        out,
+        sm_scale,
+        topk_length=lengths,
+        attn_sink=sink,
+        return_lse=True,
+    )
+    assert not torch.isnan(out).any()
+    assert not torch.isnan(lse).any()
+    # Head 0 has +inf sink -> zero output and +inf LSE on both empty and active rows.
+    assert torch.count_nonzero(out[:, 0, :]).item() == 0
+    assert torch.isposinf(lse[:, 0]).all()
+    # Empty rows (0, 1): zero output across all heads; head 1 (-inf sink) gets -inf LSE.
+    assert torch.count_nonzero(out[:2]).item() == 0
+    assert torch.isneginf(lse[:2, 1]).all()
+    # Active rows on finite/negative-inf heads match reference.
+    eff_lengths = lengths.clamp(max=513) if family == "dots3_swa" else lengths
+    ref_idx = indices.masked_fill(
+        torch.arange(topk, device=device)[None, :] >= eff_lengths[:, None], -1
+    )
+    ref_out, ref_lse = _ref_sparse_attn(
+        q[2:], kv_dequant, ref_idx[2:], sm_scale, d_v, attn_sink=sink
+    )
+    torch.testing.assert_close(out[2:, 1:], ref_out[:, 1:], atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(lse[2:, 1:], ref_lse[:, 1:], atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize(
+    "cache_format,heads",
+    [
+        ("fp8", 13),
+        ("fp8", 24),
+        ("fp8", 96),
+        ("v41_fp8", 13),
+        ("v41_fp8", 96),
+        ("v41_mixed", 13),
+        ("v41_mixed", 96),
+    ],
+)
+def test_sm120_fp8_prefill_runtime_heads_mega(cache_format: str, heads: int) -> None:
+    """Exercise fused Mega RoPE+FP8 epilogue on runtime-H SG, MG, and CuTe paths."""
+    from tests.attention.sparse_mla_prefill_utils import (
+        assert_mega_outputs,
+        epilogue,
+        fixture,
+        poison_mega_destinations,
+    )
+
+    f = fixture(65, heads, cache_format)
+    f["indices"][0][:, ::5] = -1
+    f["prologue"]()
+    opts = dict(
+        topk_length=f["lengths"][0],
+        attn_sink=f["sink"],
+        extra_kv_cache=f["caches"][1],
+        extra_indices=f["indices"][1],
+        extra_topk_length=f["lengths"][1],
+        return_lse=True,
+    )
+    lse = (
+        f["wrapper"]
+        .run(
+            f["rotated"],
+            f["caches"][0],
+            f["indices"][0],
+            f["context"],
+            512**-0.5,
+            **opts,
+        )
+        .clone()
+    )
+    epilogue(f["context"], f["positions"], f["cs"], f["out"], f["scales"])
+    expected, scales = f["out"].float().clone(), f["scales"].clone()
+    actual_out = torch.empty_like(f["out"])
+    actual_scales = torch.empty_like(scales)
+    actual_lse = torch.empty_like(lse)
+    poison_mega_destinations(actual_out, actual_scales, actual_lse, scales)
+    f["wrapper"].run_mega(
+        f["q"],
+        f["caches"][0],
+        f["indices"][0],
+        actual_out,
+        512**-0.5,
+        positions=f["positions"],
+        cos_sin=f["cs"],
+        output_scales=actual_scales,
+        out_lse=actual_lse,
+        **opts,
+    )
+    assert_mega_outputs(
+        (actual_out, actual_scales, actual_lse), (expected, scales, lse)
+    )
+
+
+@pytest.mark.parametrize("model", [5, 6])
+@pytest.mark.parametrize("heads", [32, 64, 96, 128])
+def test_sm120_dsv41_cute_prefill_resolver_reports_cute_resources(
+    model: int, heads: int
+) -> None:
+    """Resolver must report CuTe's 94336B shared memory and 384 threads for H%32==0."""
+    from flashinfer.mla._sparse_mla_sm120._execution import resolve_attention
+
+    kwargs = dict(
+        model=model,
+        tokens=65,
+        heads=heads,
+        topk=128,
+        extra_topk=0,
+        page_size=64,
+        extra_page_size=0,
+        page_stride_bytes=64 * 528,
+        extra_page_stride_bytes=0,
+        row_stride_bytes=528,
+        indices_stride=128,
+        extra_indices_stride=0,
+        lse_stride=heads,
+        has_lengths=False,
+        has_extra_lengths=False,
+        has_sink=False,
+        extra_fp4=False,
+        variant=1,
+        precision="fp8",
+        cpb=1,
+        sm_count=148,
+        max_shared_bytes=101376,
+    )
+    info = resolve_attention(**kwargs).inspect()
+    assert info["block_threads"] == 384
+    assert info["shared_bytes"] == 94336
+    # A device whose opt-in shared memory fits SG (71696 B) but not CuTe (94336 B)
+    # must fail at resolution time instead of crashing at launch.
+    with pytest.raises(RuntimeError, match="shared memory exceeds device capacity"):
+        resolve_attention(**dict(kwargs, max_shared_bytes=80000))
+
+
+@pytest.mark.parametrize("kv_cache_format", ["fp8", "fp8_dsv41", "fp8_dsv41_inline"])
+def test_sm120_trtllm_batch_decode_sparse_mla_dsv4_accepts_96_heads(
+    kv_cache_format: str,
+) -> None:
+    """Public DSv4 functional API supports runtime-H prefill (e.g. 96 heads, T=65)."""
+    from flashinfer.mla import trtllm_batch_decode_sparse_mla_dsv4
+
+    torch.manual_seed(1700)
+    device = torch.device("cuda")
+    num_tokens, heads, topk, page_size, num_blocks = 65, 96, 128, 64, 8
+    d_qk, d_v = 512, 512
+    s_kv = num_blocks * page_size
+    kv_bf16 = (
+        torch.randn(num_blocks, page_size, 1, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    if kv_cache_format == "fp8":
+        kv_cache = quantize_kv_dsv4(kv_bf16)
+        kv_dequant = dequantize_kv_dsv4(kv_cache)
+    elif kv_cache_format == "fp8_dsv41":
+        kv_cache = quantize_kv_dsv4_1(kv_bf16)
+        kv_dequant = dequantize_kv_dsv4_1(kv_cache)
+    else:
+        footer = quantize_kv_dsv4_1(kv_bf16)
+        kv_cache = _footer_to_inline(footer, 512, 16)
+        kv_dequant = dequantize_kv_dsv4_1(footer)
+
+    q = (
+        torch.randn(num_tokens, heads, d_qk, device=device, dtype=torch.bfloat16) / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    lengths = torch.randint(
+        1, topk + 1, (num_tokens,), device=device, dtype=torch.int32
+    )
+    ws = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+    sm_scale = d_qk**-0.5
+
+    ref_idx = indices.masked_fill(
+        torch.arange(topk, device=device)[None, :] >= lengths[:, None], -1
+    )
+    ref_out, _ = _ref_sparse_attn(q, kv_dequant, ref_idx, sm_scale, d_v)
+
+    out = trtllm_batch_decode_sparse_mla_dsv4(
+        query=q,
+        swa_kv_cache=kv_cache,
+        workspace_buffer=ws,
+        sparse_indices=indices,
+        swa_topk_lens=lengths,
+        bmm1_scale=sm_scale,
+        kv_cache_format=kv_cache_format,
+        backend="sparse",
+    )
+    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)

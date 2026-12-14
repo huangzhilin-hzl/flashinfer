@@ -26,15 +26,7 @@ PrefillLaunchResult dispatch_prefill(const execution::AttentionParams& p,
   }
   // CuTe supports DSV4_1 footer pages, DSV4_1_INLINE flat inline rows, and
   // GLM53_NOPE SG/MG inline rows with FP8 QK arithmetic.
-  const bool dsv41_cute =
-      is_dsv41(mt) && !m.extra_fp4 &&
-      (m.heads % 32 == 0 || plan.implementation == execution::Implementation::Dsv4Fp8Decode) &&
-      plan.numeric == execution::NumericRoute::FP8 &&
-      (mt == ModelType::DSV4_1 ||
-       (m.page_stride_bytes % m.row_stride_bytes == 0 &&
-        (!m.extra_topk || m.extra_page_stride_bytes % m.extra_row_stride_bytes == 0))) &&
-      m.indices_stride == size_t(m.topk) &&
-      (!m.extra_topk || m.extra_indices_stride == size_t(m.extra_topk));
+  const bool dsv41_cute = execution::uses_dsv41_cute_prefill(m, plan);
   const bool glm53_cute = mt == ModelType::GLM53_NOPE &&
                           (plan.implementation == execution::Implementation::SG ||
                            plan.implementation == execution::Implementation::MG) &&

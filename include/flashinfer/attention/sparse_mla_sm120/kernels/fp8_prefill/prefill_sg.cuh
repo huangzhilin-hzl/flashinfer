@@ -467,29 +467,20 @@ __device__ __forceinline__ void sparse_mla_prefill_math_pc(
     if (attn_sink != nullptr) {
       if ((DEDICATED && STATIC_VALID_HPB >= 8) || gid < valid_hpb) {
         float s0 = __ldg(attn_sink + h_start + gid) * LOG2E;
-        float peak0 = fmaxf(s0, sm.m_smem[gid]);
-        float weight0 = exp2f(sm.m_smem[gid] - peak0);
-        float denom0 = sm.l_smem[gid] * weight0 + exp2f(s0 - peak0);
-        il0 = sm.l_smem[gid] > 0.f ? weight0 / denom0 : 0.f;
+        il0 = prefill_sink_inv_denom(sm.m_smem[gid], sm.l_smem[gid], s0);
       } else {
         il0 = 0.f;
       }
       if constexpr (DEDICATED) {
         if constexpr (STATIC_VALID_HPB > 8) {
           float s1 = __ldg(attn_sink + h_start + gid + 8) * LOG2E;
-          float peak1 = fmaxf(s1, sm.m_smem[gid + 8]);
-          float weight1 = exp2f(sm.m_smem[gid + 8] - peak1);
-          float denom1 = sm.l_smem[gid + 8] * weight1 + exp2f(s1 - peak1);
-          il1 = sm.l_smem[gid + 8] > 0.f ? weight1 / denom1 : 0.f;
+          il1 = prefill_sink_inv_denom(sm.m_smem[gid + 8], sm.l_smem[gid + 8], s1);
         } else {
           il1 = 0.f;
         }
       } else if (gid + 8 < valid_hpb) {
         float s1 = __ldg(attn_sink + h_start + gid + 8) * LOG2E;
-        float peak1 = fmaxf(s1, sm.m_smem[gid + 8]);
-        float weight1 = exp2f(sm.m_smem[gid + 8] - peak1);
-        float denom1 = sm.l_smem[gid + 8] * weight1 + exp2f(s1 - peak1);
-        il1 = sm.l_smem[gid + 8] > 0.f ? weight1 / denom1 : 0.f;
+        il1 = prefill_sink_inv_denom(sm.m_smem[gid + 8], sm.l_smem[gid + 8], s1);
       } else {
         il1 = 0.f;
       }
@@ -1064,29 +1055,20 @@ __global__ void __launch_bounds__((Fp8PrefillResources<MT, QkMode, GatherSchedul
     if (cold.attn_sink != nullptr) {
       if ((DEDICATED && STATIC_VALID_HPB >= 8) || gid < valid_hpb) {
         float s0 = __ldg(cold.attn_sink + h_start + gid) * LOG2E;
-        float peak0 = fmaxf(s0, sm.m_smem[gid]);
-        float weight0 = exp2f(sm.m_smem[gid] - peak0);
-        float denom0 = sm.l_smem[gid] * weight0 + exp2f(s0 - peak0);
-        il0 = sm.l_smem[gid] > 0.f ? weight0 / denom0 : 0.f;
+        il0 = prefill_sink_inv_denom(sm.m_smem[gid], sm.l_smem[gid], s0);
       } else {
         il0 = 0.f;
       }
       if constexpr (DEDICATED) {
         if constexpr (STATIC_VALID_HPB > 8) {
           float s1 = __ldg(cold.attn_sink + h_start + gid + 8) * LOG2E;
-          float peak1 = fmaxf(s1, sm.m_smem[gid + 8]);
-          float weight1 = exp2f(sm.m_smem[gid + 8] - peak1);
-          float denom1 = sm.l_smem[gid + 8] * weight1 + exp2f(s1 - peak1);
-          il1 = sm.l_smem[gid + 8] > 0.f ? weight1 / denom1 : 0.f;
+          il1 = prefill_sink_inv_denom(sm.m_smem[gid + 8], sm.l_smem[gid + 8], s1);
         } else {
           il1 = 0.f;
         }
       } else if (gid + 8 < valid_hpb) {
         float s1 = __ldg(cold.attn_sink + h_start + gid + 8) * LOG2E;
-        float peak1 = fmaxf(s1, sm.m_smem[gid + 8]);
-        float weight1 = exp2f(sm.m_smem[gid + 8] - peak1);
-        float denom1 = sm.l_smem[gid + 8] * weight1 + exp2f(s1 - peak1);
-        il1 = sm.l_smem[gid + 8] > 0.f ? weight1 / denom1 : 0.f;
+        il1 = prefill_sink_inv_denom(sm.m_smem[gid + 8], sm.l_smem[gid + 8], s1);
       } else {
         il1 = 0.f;
       }
