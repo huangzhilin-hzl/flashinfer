@@ -1,0 +1,47 @@
+csrc/fmhaReduction.cu
+  s_f46a6987eb8294::t_1b3610e2561d28 81-144,364-369,371-373,382,390
+csrc/trtllm_fmha_kernel_launcher.cu
+  s_00dae23c1baa6f::t_7c0d4aacbb5f77 616-626,661-671
+flashinfer/mla/_batch_mla/_backends/trtllm_gen_backend.py
+  s_f46a6987eb8294::t_6f08c7afda517e 30,44-194,666-667,797,807-809,860,868,880-909,914-922,979,982-983,985-987,989,991-1004,1015-1016,1024,1026-1027,1118-1133,1141-1144,1170,1172,1271-1274,1290-1312
+flashinfer/mla/_core.py
+  s_f46a6987eb8294::t_d7aba1162b95a9 83,2294-2295,2958,2962-2963,3532-3550,3562-3563,3574-3575,3578-3579,3581,3583-3593,3598,5625-5628,5657-5658,5707-5708,5736-5737,5878-5879,5881,5895-5902,5908,6185-6194,6564-6567,6655-6657,6886-6907,6987-6990,7036-7037,7106-7107,7123-7140
+include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_common.cuh
+  s_f46a6987eb8294::t_6eee74f586b346 133-134,136-137,139-140
+include/flashinfer/trtllm/fmha/fmhaKernels.cuh
+  s_f46a6987eb8294::t_d873c86965a079 831-832,1038-1039
+tests/attention/test_sparse_mla_sm120.py
+  s_00dae23c1baa6f::t_e9f5b858cf25d3 4887-4888
+tests/attention/test_sparse_mla_sm120_precision.py
+  s_00dae23c1baa6f::t_1c8bb9b001f364 184
+tests/attention/test_sparse_mla_sm120_runtime_heads_prefill.py
+  s_f46a6987eb8294::t_6f6aa7138fca1d 19-20,428-429,432-433,438-439,443-445,467-469,473-474,476-489,494-496,500-627,1052
+tests/attention/test_trtllm_gen_mla.py
+  s_f46a6987eb8294::t_c74dc63a1d91a7 1308-1309,1311,1313-1315,1333-1334,1345-1372,1398-1401,1407,1438-1470,1475-1753
+tests/cpu/attention/test_sparse_mla_non_pow2_heads.py
+  s_f46a6987eb8294::t_6e122d0f471ceb 139-140,142,157,384-401,406,408,411-420,442-444,492-565,568-724,726-762,765-788,790-979,981-1013,1015,1017-1020,1022-1076,1078-1137,1139-1140,1142-1150,1153-1168,1170-1174
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9a1bbd722375f410330d19dd13063b47566cd40f",
+  "prompts": {},
+  "sessions": {
+    "s_00dae23c1baa6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-bb22-7b52-8230-eed52b328dd1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_f46a6987eb8294": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-b3b3-7eb0-84cb-314362ef9456",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
