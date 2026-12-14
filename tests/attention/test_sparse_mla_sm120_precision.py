@@ -181,7 +181,7 @@ def test_precision_no_prefill_fallback(precision):
 def test_precision_fp8_prefill_runtime_heads():
     q, main, idx, kwargs, _ = inputs(heads=13)
     wrapper = SparseMLASm120Wrapper(
-        kv_scale_format="ue8m0_g32", extra_kv_fp4=True, compute_precision="fp8"
+        kv_scale_format="ue8m0_g32", compute_precision="fp8"
     )
     q65 = q[:1].expand(65, -1, -1).contiguous()
     idx65 = idx[:1].expand(65, -1).contiguous()

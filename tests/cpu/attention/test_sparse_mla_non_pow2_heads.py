@@ -136,8 +136,10 @@ def _make_mock_trtllm_runner(
     sinks=None,
     return_lse: bool = False,
     lse=None,
+    use_fp16_softmax=None,
+    workspace_size: int = 1024,
 ) -> _BatchMLAPagedAttentionTrtllmGenBackend:
-    workspace = torch.zeros(1024, dtype=torch.uint8)
+    workspace = torch.zeros(workspace_size, dtype=torch.uint8)
     backend = _BatchMLAPagedAttentionTrtllmGenBackend(workspace)
     backend._is_planned = False
     backend._initialize_execution(
@@ -152,7 +154,7 @@ def _make_mock_trtllm_runner(
         enable_pdl=False,
         sparse_mla_top_k=sparse_mla_top_k,
         uses_shared_paged_kv_idx=True,
-        use_fp16_softmax=None,
+        use_fp16_softmax=use_fp16_softmax,
     )
     backend.kv_cache = kv_cache
     backend._qk_nope_head_dim = 128
@@ -379,17 +381,43 @@ def test_trtllm_gen_runner_cache_key_extras_handles_1d_tensor_and_list_sinks() -
         kv_cache=kv_cache,
         sinks=[torch.randn(96, dtype=torch.float32)],
     )
+    runner_fp16_softmax = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=kv_cache,
+        sinks=None,
+        use_fp16_softmax=True,
+    )
+    runner_supplied_lse = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=kv_cache,
+        return_lse=False,
+        lse=torch.empty((2, 96), dtype=torch.float32),
+    )
+    runner_return_lse = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=kv_cache,
+        return_lse=True,
+        lse=None,
+    )
 
     key_none = runner_none.get_cache_key_extras(inputs)
     key_tensor = runner_tensor.get_cache_key_extras(inputs)
     key_list = runner_list.get_cache_key_extras(inputs)
+    key_fp16 = runner_fp16_softmax.get_cache_key_extras(inputs)
 
-    # sinks_key is at index 14; 1D tensor must hash in O(1) as ((96,), float32),
-    # not iterate element-by-element across 96 scalar entries.
+    # sinks_key is at index 14; 1D tensor and singleton list unify to ((96,), float32).
     assert key_none[14] is None
     assert key_tensor[14] == ((96,), torch.float32)
-    assert key_list[14] == (((96,), torch.float32),)
-    assert len({key_none, key_tensor, key_list}) == 3
+    assert key_list == key_tensor
+    assert key_none != key_tensor
+    # use_fp16_softmax must distinguish tuning keys.
+    assert key_fp16 != key_none
+    assert key_fp16[-1] is True
+    assert key_none[-1] is False
+    # Supplied lse with return_lse=False must hash identically to return_lse=True.
+    assert runner_supplied_lse.get_cache_key_extras(
+        inputs
+    ) == runner_return_lse.get_cache_key_extras(inputs)
 
 
 def test_trtllm_gen_runner_reuses_workspace_counter_buffer_on_cuda(monkeypatch) -> None:
@@ -410,6 +438,9 @@ def test_trtllm_gen_runner_reuses_workspace_counter_buffer_on_cuda(monkeypatch) 
 
     class _FakeCudaDevice:
         type = "cuda"
+
+        def __eq__(self, other):
+            return other == torch.device("cpu") or isinstance(other, _FakeCudaDevice)
 
     class _FakeQueryProxy:
         """Minimal query wrapper reporting device.type == 'cuda' on CPU hosts."""
@@ -458,74 +489,689 @@ def test_trtllm_gen_runner_reuses_workspace_counter_buffer_on_cuda(monkeypatch) 
     assert seen_counters[1] is shared_counter
 
 
-def test_trtllm_gen_runner_internal_head_padding_noncontiguous_out_and_empty_batch() -> (
-    None
-):
+@pytest.mark.parametrize("num_heads", [70, 96, 97, 128])
+@pytest.mark.parametrize("ragged", [False, True])
+def test_trtllm_gen_runner_noncontiguous_out_preserves_sentinels(
+    num_heads: int, ragged: bool
+) -> None:
+    """F1: Both native and head-padded paths stage non-contiguous outputs safely."""
+
+    def fake_native_packed_store(*args):
+        out_exec = args[0]
+        # Native TMA/reduction requires packed contiguous, 16-byte-aligned output.
+        assert out_exec.is_contiguous()
+        assert out_exec.data_ptr() % 16 == 0
+        exec_heads = out_exec.shape[-2]
+        view_shape = (1, exec_heads, 1) if ragged else (1, 1, exec_heads, 1)
+        out_exec.copy_(
+            torch.arange(exec_heads, dtype=torch.bfloat16)
+            .view(*view_shape)
+            .expand_as(out_exec)
+        )
+
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    sentinel = -99.0
+    if ragged:
+        total_q = 4
+        out_backing = torch.full(
+            (total_q, num_heads + 4, 512), sentinel, dtype=torch.bfloat16
+        )
+        out = out_backing[:, :num_heads, :]
+        query = torch.randn((total_q, num_heads, 576), dtype=torch.bfloat16)
+        block_tables = torch.zeros((total_q, 128), dtype=torch.int32)
+        seq_lens = torch.full((2,), 128, dtype=torch.int32)
+        cum_q = torch.tensor([0, 2, 4], dtype=torch.int32)
+        runner = _make_mock_trtllm_runner(
+            native_run=fake_native_packed_store, kv_cache=kv_cache, return_lse=False
+        )
+        ret = runner.forward(
+            [query, block_tables, seq_lens, out], cum_seq_lens_q=cum_q, max_q_len=2
+        )
+        expected_out = (
+            torch.arange(num_heads, dtype=torch.bfloat16)
+            .view(1, num_heads, 1)
+            .expand_as(out)
+        )
+        sentinel_slice = out_backing[:, num_heads:, :]
+    else:
+        out_backing = torch.full(
+            (2, 2, num_heads + 4, 512), sentinel, dtype=torch.bfloat16
+        )
+        out = out_backing[:, :, :num_heads, :]
+        query = torch.randn((2, 2, num_heads, 576), dtype=torch.bfloat16)
+        block_tables = torch.zeros((2, 2, 128), dtype=torch.int32)
+        seq_lens = torch.full((2,), 128, dtype=torch.int32)
+        runner = _make_mock_trtllm_runner(
+            native_run=fake_native_packed_store, kv_cache=kv_cache, return_lse=False
+        )
+        ret = runner.forward([query, block_tables, seq_lens, out])
+        expected_out = (
+            torch.arange(num_heads, dtype=torch.bfloat16)
+            .view(1, 1, num_heads, 1)
+            .expand_as(out)
+        )
+        sentinel_slice = out_backing[:, :, num_heads:, :]
+
+    assert not out.is_contiguous()
+    assert ret is out
+    assert torch.equal(out, expected_out)
+    assert torch.equal(sentinel_slice, torch.full_like(sentinel_slice, sentinel))
+
+
+def test_trtllm_gen_runner_misaligned_contiguous_out_is_staged() -> None:
+    """F1: Contiguous but non-16B-aligned output views are staged into aligned storage."""
+    num_heads = 96
+    seen_aligned = []
+
+    def fake_native_run(*args):
+        out_exec = args[0]
+        seen_aligned.append(out_exec.data_ptr() % 16 == 0 and out_exec.is_contiguous())
+        out_exec.fill_(3.0)
+
+    flat_backing = torch.full(
+        (1 * 1 * num_heads * 512 + 8,), -7.0, dtype=torch.bfloat16
+    )
+    # Offset by 1 BF16 element (2 bytes) -> contiguous but not 16B-aligned.
+    out = flat_backing[1 : 1 + num_heads * 512].view(1, 1, num_heads, 512)
+    assert out.is_contiguous()
+    assert out.data_ptr() % 16 != 0
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    runner = _make_mock_trtllm_runner(native_run=fake_native_run, kv_cache=kv_cache)
+    ret = runner.forward(
+        [
+            torch.randn((1, 1, num_heads, 576), dtype=torch.bfloat16),
+            torch.zeros((1, 1, 128), dtype=torch.int32),
+            torch.full((1,), 128, dtype=torch.int32),
+            out,
+        ]
+    )
+    assert ret is out
+    assert seen_aligned == [True]
+    assert torch.equal(out, torch.full_like(out, 3.0))
+    assert flat_backing[0].item() == -7.0
+    assert torch.equal(
+        flat_backing[1 + num_heads * 512 :],
+        torch.full((7,), -7.0, dtype=torch.bfloat16),
+    )
+
+
+def test_trtllm_gen_empty_batch_skips_native_and_autotuner(monkeypatch) -> None:
+    """F2: Empty B=0, Q=0, and ragged total_q=0 exit before autotuner and native launch."""
+    import flashinfer.mla._core as mla_core
+
+    native_calls = 0
+
+    def forbid_native(*args):
+        nonlocal native_calls
+        native_calls += 1
+        raise AssertionError("native launcher must not be called for empty requests")
+
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    runner = _make_mock_trtllm_runner(native_run=forbid_native, kv_cache=kv_cache)
+
+    # Runner direct: B == 0, uniform Q == 0, and ragged total_q == 0.
+    for shape_q, shape_bt, shape_sl, shape_out, extra_kwargs in (
+        ((0, 1, 70, 576), (0, 1, 128), (0,), (0, 1, 70, 512), {}),
+        ((2, 0, 96, 576), (2, 0, 128), (2,), (2, 0, 96, 512), {}),
+        (
+            (0, 96, 576),
+            (0, 128),
+            (2,),
+            (0, 96, 512),
+            {
+                "cum_seq_lens_q": torch.tensor([0, 0, 0], dtype=torch.int32),
+                "max_q_len": 1,
+            },
+        ),
+    ):
+        out = torch.empty(shape_out, dtype=torch.bfloat16)
+        ret = runner.forward(
+            [
+                torch.empty(shape_q, dtype=torch.bfloat16),
+                torch.empty(shape_bt, dtype=torch.int32),
+                torch.zeros(shape_sl, dtype=torch.int32),
+                out,
+            ],
+            **extra_kwargs,
+        )
+        assert ret is out
+    assert native_calls == 0
+
+    # End-to-end _mla_with_kv_cache_impl: neither AutoTuner nor JIT module is invoked.
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr(
+        mla_core,
+        "get_trtllm_gen_fmha_module",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("native module must not load on empty batch")
+        ),
+    )
+    monkeypatch.setattr(
+        mla_core.AutoTuner,
+        "choose_one",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("autotuner must not run on empty batch")
+        ),
+    )
+
+    ws = torch.zeros(1024, dtype=torch.uint8)
+    for b, q_len, heads in ((0, 1, 70), (2, 0, 96)):
+        user_out = torch.empty((b, q_len, heads, 512), dtype=torch.bfloat16)
+        user_lse = torch.empty((b * q_len, heads), dtype=torch.float32)
+        out_ret, lse_ret = mla_core._mla_with_kv_cache_impl(
+            query=torch.empty((b, q_len, heads, 576), dtype=torch.bfloat16),
+            kv_cache=kv_cache,
+            workspace_buffer=ws,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=torch.empty((b, q_len, 128), dtype=torch.int32),
+            seq_lens=torch.zeros((b,), dtype=torch.int32),
+            max_seq_len=128,
+            sparse_mla_top_k=128,
+            out=user_out,
+            lse=user_lse,
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+        assert out_ret is user_out
+        assert lse_ret is user_lse
+
+    # Malformed sinks on an empty batch must still be rejected.
+    with pytest.raises(ValueError, match="sinks"):
+        mla_core._mla_with_kv_cache_impl(
+            query=torch.empty((0, 1, 70, 576), dtype=torch.bfloat16),
+            kv_cache=kv_cache,
+            workspace_buffer=ws,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=torch.empty((0, 1, 128), dtype=torch.int32),
+            seq_lens=torch.empty((0,), dtype=torch.int32),
+            max_seq_len=128,
+            sparse_mla_top_k=128,
+            sinks=torch.zeros((69,), dtype=torch.float32),
+            backend="trtllm-gen",
+        )
+
+
+@pytest.mark.parametrize("num_heads,expected_padded", [(70, 96), (96, 96), (97, 128)])
+@pytest.mark.parametrize("ragged", [False, True])
+def test_trtllm_gen_sink_normalization_and_validation(
+    num_heads: int, expected_padded: int, ragged: bool
+) -> None:
+    """F3: List, tuple, strided, and malformed sinks are normalized/validated uniformly."""
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    base_sink = torch.arange(num_heads, dtype=torch.float32) + 0.25
+    strided_backing = torch.full((num_heads * 2,), -5.0, dtype=torch.float32)
+    strided_backing[::2] = base_sink
+    strided_sink = strided_backing[::2]
+    assert not strided_sink.is_contiguous()
+
+    def make_inputs():
+        if ragged:
+            return (
+                [
+                    torch.randn((3, num_heads, 576), dtype=torch.bfloat16),
+                    torch.zeros((3, 128), dtype=torch.int32),
+                    torch.full((2,), 128, dtype=torch.int32),
+                    torch.empty((3, num_heads, 512), dtype=torch.bfloat16),
+                ],
+                {
+                    "cum_seq_lens_q": torch.tensor([0, 1, 3], dtype=torch.int32),
+                    "max_q_len": 2,
+                },
+            )
+        return (
+            [
+                torch.randn((2, 1, num_heads, 576), dtype=torch.bfloat16),
+                torch.zeros((2, 1, 128), dtype=torch.int32),
+                torch.full((2,), 128, dtype=torch.int32),
+                torch.empty((2, 1, num_heads, 512), dtype=torch.bfloat16),
+            ],
+            {},
+        )
+
+    for sink_arg in (
+        base_sink,
+        [base_sink],
+        (base_sink,),
+        strided_sink,
+        [strided_sink],
+    ):
+        captured = {}
+
+        def fake_native_run(*args):
+            captured["sinks"] = args[22]
+
+        runner = _make_mock_trtllm_runner(
+            native_run=fake_native_run, kv_cache=kv_cache, sinks=sink_arg
+        )
+        inputs, extra = make_inputs()
+        runner.forward(inputs, **extra)
+        s = captured["sinks"]
+        assert isinstance(s, torch.Tensor)
+        assert s.is_contiguous()
+        assert s.dtype == torch.float32
+        assert tuple(s.shape) == (expected_padded,)
+        assert torch.equal(s[:num_heads], base_sink)
+        if expected_padded > num_heads:
+            assert torch.equal(
+                s[num_heads:],
+                torch.zeros(expected_padded - num_heads, dtype=torch.float32),
+            )
+
+    # Malformed sink representations must raise before native launch.
+    for bad_sink, exc_type in (
+        ([], ValueError),
+        ([base_sink, base_sink], ValueError),
+        (base_sink.unsqueeze(0), ValueError),
+        (base_sink[:-1], ValueError),
+        (base_sink.to(torch.bfloat16), ValueError),
+        (torch.empty((num_heads,), dtype=torch.float32, device="meta"), ValueError),
+        ("not-a-tensor", TypeError),
+    ):
+        runner = _make_mock_trtllm_runner(
+            native_run=lambda *a: (_ for _ in ()).throw(
+                AssertionError("should reject")
+            ),
+            kv_cache=kv_cache,
+            sinks=bad_sink,
+        )
+        inputs, extra = make_inputs()
+        with pytest.raises(exc_type):
+            runner.forward(inputs, **extra)
+
+
+def test_trtllm_gen_metadata_compaction_and_stride_validation() -> None:
+    """F4: Strided metadata are compacted; invalid innermost strides/devices/dtypes raise."""
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    captured = {}
+
+    def fake_native_run(*args):
+        captured["query"] = args[2]
+        captured["block_tables"] = args[7]
+        captured["seq_lens"] = args[8]
+        captured["cum_seq_lens_q"] = args[23]
+
+    # Strided sparse indices (stride 132 vs logical 128) and strided seq_lens.
+    idx_storage = torch.full((2, 2, 132), 777, dtype=torch.int32)
+    idx_expected = torch.arange(2 * 2 * 128, dtype=torch.int32).reshape(2, 2, 128)
+    idx_storage[..., :128] = idx_expected
+    idx_strided = idx_storage[..., :128]
+    assert not idx_strided.is_contiguous()
+
+    sl_storage = torch.tensor([128, -1, 96, -1], dtype=torch.int32)
+    sl_strided = sl_storage[::2]
+    assert not sl_strided.is_contiguous()
+
+    # Broadcast query (stride 0 on batch dim) must be compacted for TMA.
+    q_single = torch.randn((1, 2, 96, 576), dtype=torch.bfloat16)
+    q_broadcast = q_single.expand(2, 2, 96, 576)
+    out = torch.empty((2, 2, 96, 512), dtype=torch.bfloat16)
+
+    runner = _make_mock_trtllm_runner(native_run=fake_native_run, kv_cache=kv_cache)
+    runner.forward([q_broadcast, idx_strided, sl_strided, out])
+    assert captured["block_tables"].is_contiguous()
+    assert torch.equal(captured["block_tables"], idx_expected)
+    assert captured["seq_lens"].is_contiguous()
+    assert torch.equal(captured["seq_lens"], torch.tensor([128, 96], dtype=torch.int32))
+    assert captured["query"].is_contiguous()
+    assert captured["query"].data_ptr() % 16 == 0
+
+    # Strided cum_seq_lens_q is compacted on ragged path.
+    cum_storage = torch.tensor([0, -1, 2, -1, 4], dtype=torch.int32)
+    cum_strided = cum_storage[::2]
+    assert not cum_strided.is_contiguous()
+    runner.forward(
+        [
+            torch.randn((4, 96, 576), dtype=torch.bfloat16),
+            idx_storage.reshape(4, 132)[:, :128],
+            sl_strided,
+            torch.empty((4, 96, 512), dtype=torch.bfloat16),
+        ],
+        cum_seq_lens_q=cum_strided,
+        max_q_len=2,
+    )
+    assert captured["cum_seq_lens_q"].is_contiguous()
+    assert torch.equal(
+        captured["cum_seq_lens_q"], torch.tensor([0, 2, 4], dtype=torch.int32)
+    )
+
+    # Unsupported innermost Q stride (stride(-1) != 1) must be rejected.
+    q_bad_inner = torch.randn((1, 1, 96, 576 * 2), dtype=torch.bfloat16)[..., ::2]
+    assert q_bad_inner.stride(-1) == 2
+    with pytest.raises(ValueError, match="unit innermost stride"):
+        runner.forward(
+            [
+                q_bad_inner,
+                torch.zeros((1, 1, 128), dtype=torch.int32),
+                torch.full((1,), 128, dtype=torch.int32),
+                torch.empty((1, 1, 96, 512), dtype=torch.bfloat16),
+            ]
+        )
+
+    # Unsupported innermost KV stride (stride(-1) != 1) must be rejected.
+    kv_bad_inner = torch.zeros((4, 1, 32, 576 * 2), dtype=torch.bfloat16)[..., ::2]
+    assert kv_bad_inner.stride(-1) == 2
+    bad_kv_runner = _make_mock_trtllm_runner(
+        native_run=fake_native_run, kv_cache=kv_bad_inner
+    )
+    with pytest.raises(ValueError, match="unit innermost stride"):
+        bad_kv_runner.forward(
+            [
+                torch.randn((1, 1, 96, 576), dtype=torch.bfloat16),
+                torch.zeros((1, 1, 128), dtype=torch.int32),
+                torch.full((1,), 128, dtype=torch.int32),
+                torch.empty((1, 1, 96, 512), dtype=torch.bfloat16),
+            ]
+        )
+
+    # Non-contiguous workspace_buffer and wrong-dtype/device metadata must be rejected.
+    bad_ws_runner = _make_mock_trtllm_runner(
+        native_run=fake_native_run, kv_cache=kv_cache
+    )
+    bad_ws_runner._workspace_buffer = torch.zeros(2048, dtype=torch.uint8)[::2]
+    with pytest.raises(ValueError, match="workspace_buffer must be contiguous"):
+        bad_ws_runner.forward(
+            [
+                torch.randn((1, 1, 96, 576), dtype=torch.bfloat16),
+                torch.zeros((1, 1, 128), dtype=torch.int32),
+                torch.full((1,), 128, dtype=torch.int32),
+                torch.empty((1, 1, 96, 512), dtype=torch.bfloat16),
+            ]
+        )
+    with pytest.raises(ValueError, match="block_tables"):
+        runner.forward(
+            [
+                torch.randn((1, 1, 96, 576), dtype=torch.bfloat16),
+                torch.zeros((1, 1, 128), dtype=torch.int64),
+                torch.full((1,), 128, dtype=torch.int32),
+                torch.empty((1, 1, 96, 512), dtype=torch.bfloat16),
+            ]
+        )
+    with pytest.raises(ValueError, match="seq_lens"):
+        runner.forward(
+            [
+                torch.randn((1, 1, 96, 576), dtype=torch.bfloat16),
+                torch.zeros((1, 1, 128), dtype=torch.int32),
+                torch.empty((1,), dtype=torch.int32, device="meta"),
+                torch.empty((1, 1, 96, 512), dtype=torch.bfloat16),
+            ]
+        )
+
+
+def test_mla_dynamic_sparse_multitoken_autotune_profiles_and_lse_cap() -> None:
+    """F6: Multi-token dynamic sparse tuning builds [B*Q] lengths and respects LSE workspace cap."""
+    import flashinfer.mla._core as mla_core
+    from flashinfer.autotuner import AutoTuner
+
+    batch_size, q_len, num_heads, topk = 2, 4, 96, 128
+    kv_cache = torch.zeros((4, 1, 32, 512), dtype=torch.bfloat16)
+    query = torch.randn((batch_size, q_len, num_heads, 512), dtype=torch.bfloat16)
+    block_tables = torch.zeros((batch_size, q_len, topk), dtype=torch.int32)
+    seq_lens = torch.full((batch_size,), 128, dtype=torch.int32)
+    out = torch.empty((batch_size, q_len, num_heads, 512), dtype=torch.bfloat16)
+    top_k_lens = torch.full((batch_size * q_len,), topk, dtype=torch.int32)
+    workspace = torch.zeros(128 * 1024 * 1024, dtype=torch.uint8)
+
+    config = mla_core._build_mla_decode_tuning_config(
+        kv_cache=kv_cache,
+        block_tables=block_tables,
+        workspace_buffer=workspace,
+        runner_names=("trtllm-gen",),
+        q_len=q_len,
+        num_heads=num_heads,
+        kv_lora_rank=512,
+        max_seq_len=128,
+        device=torch.device("cpu"),
+        has_sparse_mla_top_k_lens=True,
+        sparse_mla_top_k=topk,
+    )
+    inputs = [query, block_tables, seq_lens, out, top_k_lens.view(batch_size, q_len)]
+    profiles = AutoTuner.get()._generate_optimization_profiles(config, inputs)
+    assert len(profiles) > 0
+    saw_b8 = False
+    for profile in profiles:
+        opt_shapes = profile.get_opt_shapes()
+        b_opt = opt_shapes[0][0]
+        assert opt_shapes[0] == (b_opt, q_len, num_heads, 512)
+        assert opt_shapes[1] == (b_opt, q_len, topk)
+        assert opt_shapes[2] == (b_opt,)
+        assert opt_shapes[3] == (b_opt, q_len, num_heads, 512)
+        assert opt_shapes[4] == (b_opt, q_len)
+        if b_opt == 8:
+            saw_b8 = True
+            synth_lens = profile.tensor_initializers[4](
+                opt_shapes[4], torch.int32, torch.device("cpu")
+            )
+            assert tuple(synth_lens.shape) == (8, 4)
+            assert torch.equal(synth_lens, torch.full((8, 4), topk, dtype=torch.int32))
+            # Runner must flatten [B, Q] back to contiguous 1D [B * Q] before native dispatch.
+            seen_top_k_lens = []
+            runner = _make_mock_trtllm_runner(
+                native_run=lambda *args: seen_top_k_lens.append(args[33]),
+                kv_cache=kv_cache,
+                sparse_mla_top_k=topk,
+            )
+            runner.forward(
+                [
+                    torch.randn((8, 4, num_heads, 512), dtype=torch.bfloat16),
+                    torch.zeros((8, 4, topk), dtype=torch.int32),
+                    torch.full((8,), 128, dtype=torch.int32),
+                    torch.empty((8, 4, num_heads, 512), dtype=torch.bfloat16),
+                    synth_lens,
+                ]
+            )
+            assert len(seen_top_k_lens) == 1
+            assert tuple(seen_top_k_lens[0].shape) == (32,)
+            assert seen_top_k_lens[0].is_contiguous()
+            assert seen_top_k_lens[0].data_ptr() == synth_lens.data_ptr()
+    assert saw_b8
+
+    nearest = AutoTuner._find_nearest_profile(
+        tuple(tuple(t.shape) for t in inputs), config
+    )
+    assert nearest[4][1] == q_len
+
+    # ConstraintSpec callback must be identity-stable across repeated calls.
+    config2 = mla_core._build_mla_decode_tuning_config(
+        kv_cache=kv_cache,
+        block_tables=block_tables,
+        workspace_buffer=workspace,
+        runner_names=("trtllm-gen",),
+        q_len=q_len,
+        num_heads=num_heads,
+        kv_lora_rank=512,
+        max_seq_len=128,
+        device=torch.device("cpu"),
+        has_sparse_mla_top_k_lens=True,
+        sparse_mla_top_k=topk,
+    )
+    assert config2 is config
+
+    # LSE profiling cap: 128 MiB workspace with H=97 (padded to 128), Q=1 fits <= 508 batches.
+    lse_buckets = mla_core._compute_mla_decode_buckets(
+        workspace,
+        ("trtllm-gen",),
+        q_len=1,
+        num_heads=97,
+        kv_lora_rank=512,
+        max_seq_len=128,
+        device=torch.device("cpu"),
+        cute_dsl_impl="auto",
+        sinks=None,
+        lse_requested=True,
+        sparse_mla_top_k=128,
+    )
+    assert max(lse_buckets) <= 508
+
+    # Runner get_valid_tactics must also reject synthetic buckets exceeding LSE workspace.
+    small_ws_runner = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16),
+        return_lse=True,
+        workspace_size=4 * 1024 * 1024,  # 4 MiB -> fits <= 12 batches at padded H=128
+    )
+    q_small = torch.empty((8, 1, 97, 576), dtype=torch.bfloat16)
+    q_large = torch.empty((32, 1, 97, 576), dtype=torch.bfloat16)
+    assert small_ws_runner.get_valid_tactics([q_small], None) == [-1]
+    assert small_ws_runner.get_valid_tactics([q_large], None) == []
+
+
+def test_trtllm_gen_sparse_rejects_d320_and_mixed_dtypes_preserves_dense_d320() -> None:
+    """F8: Sparse D320/256 and mixed sparse dtypes are rejected early; dense D320 stays valid."""
+    for num_heads in (32, 64, 96, 128):
+        reason = _trtllm_gen_mla_incompatibility_reason(
+            num_heads_q=num_heads,
+            block_size=32,
+            sparse_mla_top_k=128,
+            kv_lora_rank=256,
+            qk_rope_head_dim=64,
+            q_dtype=torch.bfloat16,
+            kv_dtype=torch.bfloat16,
+        )
+        assert reason is not None and "(256, 64)" in reason
+
+    # Dense D320/256 remains supported for valid dense head counts.
+    for num_heads in (32, 64):
+        assert (
+            _trtllm_gen_mla_incompatibility_reason(
+                num_heads_q=num_heads,
+                block_size=32,
+                sparse_mla_top_k=0,
+                kv_lora_rank=256,
+                qk_rope_head_dim=64,
+                q_dtype=torch.bfloat16,
+                kv_dtype=torch.bfloat16,
+            )
+            is None
+        )
+
+    # Sparse D576/512 and D512/512 with matching BF16/FP8 remain supported.
+    for dims in ((512, 64), (512, 0)):
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            assert (
+                _trtllm_gen_mla_incompatibility_reason(
+                    num_heads_q=96,
+                    block_size=64,
+                    sparse_mla_top_k=128,
+                    kv_lora_rank=dims[0],
+                    qk_rope_head_dim=dims[1],
+                    q_dtype=dtype,
+                    kv_dtype=dtype,
+                )
+                is None
+            )
+
+    # Mixed BF16 Q / FP8 KV sparse has no shipped cubins and is rejected early.
+    mixed_reason = _trtllm_gen_mla_incompatibility_reason(
+        num_heads_q=96,
+        block_size=64,
+        sparse_mla_top_k=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.float8_e4m3fn,
+    )
+    assert mixed_reason is not None and "matching" in mixed_reason
+
+
+@pytest.mark.parametrize("num_heads", [70, 96])
+def test_mla_uniform_lse_nonflattenable_3d_and_supplied_lse_without_return_lse(
+    monkeypatch, num_heads: int
+) -> None:
+    """F9: Non-flattenable 3D LSE views stage safely; supplied LSE is written when return_lse=False."""
+    import flashinfer.mla._core as mla_core
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+
     def fake_native_run(*args):
         out_exec = args[0]
         lse_exec = args[28]
-        if out_exec.numel() > 0:
-            out_exec.copy_(
-                torch.arange(out_exec.shape[-2], dtype=torch.bfloat16)
-                .view(1, 1, out_exec.shape[-2], 1)
-                .expand_as(out_exec)
-            )
-        if lse_exec is not None and lse_exec.numel() > 0:
-            lse_exec.copy_(
-                torch.arange(lse_exec.shape[-1], dtype=torch.float32)
-                .view(1, lse_exec.shape[-1])
-                .expand_as(lse_exec)
-            )
+        out_exec.fill_(1.5)
+        assert lse_exec is not None
+        vals = (
+            torch.arange(lse_exec.numel(), dtype=torch.float32).reshape_as(lse_exec)
+            + 1.0
+        )
+        lse_exec.copy_(vals)
 
-    num_heads = 70
+    class _FakeMod:
+        trtllm_paged_attention_decode = staticmethod(fake_native_run)
+
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr(trtllm_mod, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+
+    batch_size, q_len = 2, 4
     kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
-    # Non-contiguous out view (sliced out of a wider buffer) and 3D-backed lse view.
-    out_backing = torch.full((2, 2, num_heads + 4, 512), -99.0, dtype=torch.bfloat16)
-    out = out_backing[:, :, :num_heads, :]
-    assert not out.is_contiguous()
-    lse_3d = torch.full((2, 2, num_heads), -99.0, dtype=torch.float32)
-    lse_2d = lse_3d.view(4, num_heads)
-    runner = _make_mock_trtllm_runner(
-        native_run=fake_native_run,
+    query = torch.randn((batch_size, q_len, num_heads, 576), dtype=torch.bfloat16)
+    block_tables = torch.zeros((batch_size, q_len, 128), dtype=torch.int32)
+    seq_lens = torch.full((batch_size,), 128, dtype=torch.int32)
+    ws = torch.zeros(1024, dtype=torch.uint8)
+
+    # Batch-pitched 3D LSE view (2, 5, H)[:, :4, :] cannot collapse via .view().
+    sentinel = -55.0
+    lse_backing = torch.full(
+        (batch_size, q_len + 1, num_heads), sentinel, dtype=torch.float32
+    )
+    lse_view = lse_backing[:, :q_len, :]
+    with pytest.raises(RuntimeError):
+        lse_view.view(batch_size * q_len, num_heads)
+
+    # Case 1: return_lse=False with supplied 3D non-flattenable LSE must still write lse_view.
+    out_only = mla_core._mla_with_kv_cache_impl(
+        query=query,
         kv_cache=kv_cache,
-        return_lse=True,
-        lse=lse_2d,
+        workspace_buffer=ws,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=block_tables,
+        seq_lens=seq_lens,
+        max_seq_len=128,
+        sparse_mla_top_k=128,
+        lse=lse_view,
+        return_lse=False,
+        backend="trtllm-gen",
     )
-    query = torch.randn((2, 2, num_heads, 576), dtype=torch.bfloat16)
-    block_tables = torch.zeros((2, 2, 128), dtype=torch.int32)
-    seq_lens = torch.full((2,), 128, dtype=torch.int32)
-
-    ret = runner.forward([query, block_tables, seq_lens, out])
-    assert ret is out
-    expected_out = (
-        torch.arange(num_heads, dtype=torch.bfloat16)
-        .view(1, 1, num_heads, 1)
-        .expand_as(out)
-    )
-    assert torch.equal(out, expected_out)
-    # Untouched sentinel columns in backing buffer must stay intact.
-    assert torch.equal(
-        out_backing[:, :, num_heads:, :],
-        torch.full((2, 2, 4, 512), -99.0, dtype=torch.bfloat16),
-    )
+    assert isinstance(out_only, torch.Tensor)
+    exec_heads = _trtllm_gen_sparse_mla_padded_heads(num_heads, 128)
     expected_lse = (
-        torch.arange(num_heads, dtype=torch.float32)
-        .view(1, 1, num_heads)
-        .expand_as(lse_3d)
+        torch.arange(batch_size * q_len * exec_heads, dtype=torch.float32).reshape(
+            batch_size * q_len, exec_heads
+        )[:, :num_heads]
+        + 1.0
+    ).reshape(batch_size, q_len, num_heads)
+    assert torch.equal(lse_view, expected_lse)
+    assert torch.equal(
+        lse_backing[:, q_len:, :],
+        torch.full((batch_size, 1, num_heads), sentinel, dtype=torch.float32),
     )
-    assert torch.equal(lse_3d, expected_lse)
 
-    # Empty batch (batch_size == 0) with padded head count must not crash.
-    empty_q = torch.empty((0, 1, num_heads, 576), dtype=torch.bfloat16)
-    empty_bt = torch.empty((0, 1, 128), dtype=torch.int32)
-    empty_sl = torch.empty((0,), dtype=torch.int32)
-    empty_out = torch.empty((0, 1, num_heads, 512), dtype=torch.bfloat16)
-    empty_runner = _make_mock_trtllm_runner(
-        native_run=fake_native_run, kv_cache=kv_cache, return_lse=False
+    # Case 2: return_lse=True preserves caller 3D LSE object identity.
+    lse_backing.fill_(sentinel)
+    out2, lse2 = mla_core._mla_with_kv_cache_impl(
+        query=query,
+        kv_cache=kv_cache,
+        workspace_buffer=ws,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=block_tables,
+        seq_lens=seq_lens,
+        max_seq_len=128,
+        sparse_mla_top_k=128,
+        lse=lse_view,
+        return_lse=True,
+        backend="trtllm-gen",
     )
-    assert (
-        empty_runner.forward([empty_q, empty_bt, empty_sl, empty_out]).shape
-        == empty_out.shape
+    assert lse2 is lse_view
+    assert torch.equal(lse_view, expected_lse)
+    assert torch.equal(
+        lse_backing[:, q_len:, :],
+        torch.full((batch_size, 1, num_heads), sentinel, dtype=torch.float32),
     )
 
 

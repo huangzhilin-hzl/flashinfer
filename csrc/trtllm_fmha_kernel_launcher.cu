@@ -613,6 +613,17 @@ void trtllm_paged_attention_decode(
   int kv_stride_batch = key_cache.stride(0) * stride_idx_factor;         // batch
 
   // Query stride: [num_tokens, num_heads, head_dim]
+  TVM_FFI_ICHECK_EQ(query.stride(-1), 1) << "query must have unit innermost stride";
+  TVM_FFI_ICHECK_EQ(key_cache.stride(-1), 1) << "key_cache must have unit innermost stride";
+  TVM_FFI_ICHECK_EQ(value_cache.stride(-1), 1) << "value_cache must have unit innermost stride";
+  TVM_FFI_ICHECK(block_tables.IsContiguous()) << "block_tables must be contiguous";
+  TVM_FFI_ICHECK(seq_lens.IsContiguous()) << "seq_lens must be contiguous";
+  if (cum_seq_lens_q.has_value()) {
+    TVM_FFI_ICHECK(cum_seq_lens_q.value().IsContiguous()) << "cum_seq_lens_q must be contiguous";
+  }
+  if (sparse_mla_top_k > 0 || head_dim_v != head_dim_o) {
+    TVM_FFI_ICHECK(out.IsContiguous()) << "MLA output tensor must be contiguous";
+  }
   int q_stride_tokens = query.stride(0);  // stride between tokens
   int q_stride_heads = query.stride(1);   // stride between heads
 
@@ -647,9 +658,17 @@ void trtllm_paged_attention_decode(
 
   float* attention_sinks_ptr = nullptr;
   if (attention_sinks.has_value()) {
-    TVM_FFI_ICHECK_EQ(attention_sinks.value().dtype(), dl_float32)
-        << "attention_sinks must be a float tensor";
-    attention_sinks_ptr = static_cast<float*>(attention_sinks.value().data_ptr());
+    auto const& sinks = attention_sinks.value();
+    TVM_FFI_ICHECK_EQ(sinks.dtype(), dl_float32) << "attention_sinks must be a float tensor";
+    TVM_FFI_ICHECK_EQ(sinks.ndim(), 1) << "attention_sinks must be a 1D tensor";
+    TVM_FFI_ICHECK_EQ(sinks.size(0), num_qo_heads)
+        << "attention_sinks must have length num_qo_heads";
+    TVM_FFI_ICHECK_EQ(sinks.device().device_type, query.device().device_type)
+        << "attention_sinks must be on the same device as query";
+    TVM_FFI_ICHECK_EQ(sinks.device().device_id, query.device().device_id)
+        << "attention_sinks must be on the same device as query";
+    TVM_FFI_ICHECK(sinks.IsContiguous()) << "attention_sinks must be contiguous";
+    attention_sinks_ptr = static_cast<float*>(sinks.data_ptr());
   }
   float* lse_ptr = nullptr;
   if (lse.has_value()) {

@@ -828,6 +828,8 @@ class TllmGenFmhaKernel {
       // waves: shorter CTAs also balance mixed KV lengths. Not for MLA (own rules). Base CTAs
       // must not exceed the counters the launcher allocates: round_up(max(B x Hq, SMs), 8).
       int64_t const baseNumCtas = static_cast<int64_t>(numCtasX) * numCtasY * numCtasZ;
+      FLASHINFER_CHECK(baseNumCtas > 0,
+                       "Invalid launch grid for multi-CTA KV split: baseNumCtas must be positive.");
       int64_t const oneWaveSplits = params.mMultiProcessorCount / baseNumCtas;
       int64_t const numCounters = std::max<int64_t>(
           static_cast<int64_t>(params.mBatchSize) * params.mNumHeadsQ, params.mMultiProcessorCount);
@@ -1033,6 +1035,8 @@ class TllmGenFmhaKernel {
     // The number of Ctas.
     int const numCtas = static_cast<int32_t>(params.mBatchSize * params.mMaxSeqLenQ *
                                              flashinfer::ceil_div(params.mNumHeadsQPerKv, 16));
+    FLASHINFER_CHECK(numCtas > 0,
+                     "Invalid launch grid for MLA SwapsMmaAb check: numCtas must be positive.");
     // Compute numCtasPerSeqKv.
     int const numCtasPerSeqKv =
         std::min(maxNumCtasPerSeqKv, std::max(1, int32_t(params.mMultiProcessorCount / numCtas)));

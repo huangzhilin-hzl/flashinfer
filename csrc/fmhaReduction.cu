@@ -78,6 +78,70 @@ __device__ __forceinline__ int64_t scaleByteOffset(int32_t group, int32_t headIn
 
 }  // namespace dsv4
 
+// Merge one per-head attention sink (natural-log units) into the reduced KV softmax state.
+// Maintains:
+//   outputVals = sum_i exp(logit_i - finalMaxE) * V_i
+//   sumVal     = sinkQuantScale * (sum_i exp(logit_i - finalMaxE) + exp(sinkE - finalMaxE))
+// where sinkQuantScale is 448.f for E4M3 BMM and 1.f otherwise. Rebasing both outputVals and
+// sumVal onto max(kvMaxE, sinkE) ensures exp2f always receives a non-positive argument and never
+// overflows FP32 for large finite sinks.
+template <int32_t NumElts, bool IsE4m3Bmm>
+__host__ __device__ __forceinline__ float mergeAttentionSink(float kvMaxUnscaled,
+                                                             float softmaxScaleLog2,
+                                                             float softmaxScale, float sinkE,
+                                                             float& sumVal,
+                                                             float (&outputVals)[NumElts]) {
+  float constexpr sinkQuantScale = IsE4m3Bmm ? 448.f : 1.f;
+  if (isnan(sinkE) || isnan(sumVal)) {
+    sumVal = isnan(sumVal) ? sumVal : sinkE;
+    return sumVal;
+  }
+  bool const hasKv = sumVal > 0.f;
+  if (!hasKv) {
+#pragma unroll
+    for (int32_t ii = 0; ii < NumElts; ++ii) {
+      outputVals[ii] = 0.f;
+    }
+    if (sinkE == -INFINITY) {
+      sumVal = 0.f;
+      return -INFINITY;
+    }
+    sumVal = sinkQuantScale;
+    return sinkE;
+  }
+
+  float const kvMaxE = kvMaxUnscaled * softmaxScale;
+  if (sinkE == -INFINITY) {
+    return kvMaxE;
+  }
+  if (sinkE == INFINITY) {
+#pragma unroll
+    for (int32_t ii = 0; ii < NumElts; ++ii) {
+      outputVals[ii] = 0.f;
+    }
+    sumVal = sinkQuantScale;
+    return INFINITY;
+  }
+
+  // sinkE is finite; compare log2-scaled maxima in FP64 so extreme finite values (including near
+  // FLT_MAX) never overflow intermediate products or exp2f.
+  double const kvMaxLog2D =
+      static_cast<double>(kvMaxUnscaled) * static_cast<double>(softmaxScaleLog2);
+  double const sinkLog2D = static_cast<double>(sinkE) * flashinfer::math::log2e_d;
+  if (sinkLog2D > kvMaxLog2D) {
+    float const corrScale = exp2f(static_cast<float>(kvMaxLog2D - sinkLog2D));
+#pragma unroll
+    for (int32_t ii = 0; ii < NumElts; ++ii) {
+      outputVals[ii] *= corrScale;
+    }
+    sumVal = sumVal * corrScale + sinkQuantScale;
+    return sinkE;
+  }
+  float const attentionSinkVal = exp2f(static_cast<float>(sinkLog2D - kvMaxLog2D));
+  sumVal += attentionSinkVal * sinkQuantScale;
+  return kvMaxE;
+}
+
 template <int32_t TileSizePerCtaQ, int32_t HeadDimPerCta, bool IsE4m3Bmm, typename DtypeO,
           typename DtypePartialO, bool Dsv4OutputEpilogue = false>
 __global__ void __launch_bounds__(NumThreadsPerCta, 2)
@@ -297,24 +361,25 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
       }
     }
 
-    // Update the sums with the attention sink value.
+    float const softmaxScale = static_cast<float>(static_cast<double>(softmaxScaleLog2) *
+                                                  (1.0 / flashinfer::math::log2e_d));
+    float finalMaxE = (sumVal == 0.f) ? -INFINITY : (maxVal * softmaxScale);
+
+    // Update the sums and max with the attention sink value (rebasing partialO and sumVal when the
+    // sink exceeds the KV max so large finite sinks do not overflow exp2f).
     if (attentionSinksPtr != nullptr) {
-      float attentionSinkVal = exp2f(attentionSinksPtr[localHeadIdxO] * flashinfer::math::log2e_d -
-                                     maxVal * softmaxScaleLog2);
-      // Multiply the attention sink value by 448.f if the MMA data type is e4m3 as the sum value
-      // has also included the 448.f quantization scale.
-      sumVal += IsE4m3Bmm ? attentionSinkVal * 448.f : attentionSinkVal;
+      finalMaxE = mergeAttentionSink<NumEltsPer16BVec, IsE4m3Bmm>(
+          maxVal, softmaxScaleLog2, softmaxScale, attentionSinksPtr[localHeadIdxO], sumVal,
+          outputVals);
     }
 
     // Stores the final softmax stats values to global memory if needed (Helix attention, which
     // splits seqLenKv across GPUs).
     if (storesSoftmaxStats && isValidRow && headDimIdx == 0) {
-      // The softmaxScale.
-      float softmaxScale = (softmaxScaleLog2 * (1.f / flashinfer::math::log2e_d));
       // The sumScale to unscale the 448.f quantization scale from P.
       float sumScale = IsE4m3Bmm ? (1.f / 448.f) : 1.f;
       // The final max and sum values.
-      float2 stats{maxVal * softmaxScale, sumVal * sumScale};
+      float2 stats{finalMaxE, sumVal * sumScale};
       // Store the final max and sum values to global memory.
       reinterpret_cast<float2*>(softmaxStatsPtr)[softmaxStatsRowIdx] = stats;
     }
@@ -322,7 +387,7 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
     // The final normalized scale.
     // If the output data type is e4m3, make sure that sumVal is divided by the quantization scale
     // (448.f), so 1.0f / (sumVal / 448.f) = 448.f / sumVal.
-    float normalizedScale{IsE4m3Bmm ? (448.f / sumVal) : (1.0f / sumVal)};
+    float normalizedScale{sumVal == 0.f ? 0.f : (IsE4m3Bmm ? (448.f / sumVal) : (1.0f / sumVal))};
     float2 normalizedScale2{normalizedScale, normalizedScale};
 
     // Apply the normalized scale to the reduced O values.

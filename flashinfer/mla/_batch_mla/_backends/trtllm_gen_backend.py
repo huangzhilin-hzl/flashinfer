@@ -27,6 +27,7 @@ from flashinfer.utils import (
 )
 
 from ..._utils import (
+    _normalize_optional_mla_sink,
     _round_to_seq_len_bucket,
     _check_mla_query_kv_shape,
     _check_mla_dense_page_table_shape,
@@ -40,6 +41,157 @@ from ._capabilities import (
 )
 
 _SUPPORTED_MLA_DIMENSIONS = frozenset({(512, 64), (256, 64)})
+_SUPPORTED_SPARSE_MLA_DIMENSIONS = frozenset({(512, 64), (512, 0)})
+_TRTLLM_GEN_SOFTMAX_STATS_GUARD_BYTES = 1 * 1024 * 1024
+
+
+def _trtllm_gen_mla_lse_workspace_bytes(
+    batch_size: int, padded_heads: int, q_len: int
+) -> int:
+    """Softmax-stats workspace reservation matching trtllm_fmha_kernel_launcher.cu."""
+    q_rounded = ((q_len + 255) // 256) * 256
+    return (
+        8 * padded_heads * batch_size * q_rounded
+        + _TRTLLM_GEN_SOFTMAX_STATS_GUARD_BYTES
+    )
+
+
+def _validate_trtllm_gen_functional_inputs(
+    *,
+    query: torch.Tensor,
+    query_flat: torch.Tensor,
+    kv_cache: torch.Tensor,
+    workspace_buffer: torch.Tensor,
+    block_tables: torch.Tensor,
+    seq_lens: torch.Tensor,
+    batch_size: int,
+    num_qo_heads: int,
+    sinks: Optional[Union[List[torch.Tensor], tuple[torch.Tensor, ...], torch.Tensor]],
+    bmm1_scale: Union[float, torch.Tensor],
+    bmm2_scale: Union[float, torch.Tensor],
+    cum_seq_lens_q: Optional[torch.Tensor],
+    sparse_mla_top_k_lens: Optional[torch.Tensor],
+    lse: Optional[torch.Tensor],
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Union[float, torch.Tensor],
+    Union[float, torch.Tensor],
+]:
+    """Validate and normalize functional inputs before empty-batch exit or native launch."""
+    device = query.device
+    if query_flat.stride(-1) != 1:
+        raise ValueError(
+            "query must have unit innermost stride (stride(-1) == 1) "
+            f"for trtllm-gen backend, got stride(-1)={query_flat.stride(-1)}."
+        )
+    if kv_cache.stride(-1) != 1:
+        raise ValueError(
+            "kv_cache must have unit innermost stride (stride(-1) == 1) "
+            f"for trtllm-gen backend, got stride(-1)={kv_cache.stride(-1)}."
+        )
+    if workspace_buffer.device != device:
+        raise ValueError(
+            "workspace_buffer must be on the same device as query, "
+            f"got {workspace_buffer.device} and {device}."
+        )
+    if not workspace_buffer.is_contiguous():
+        raise ValueError("workspace_buffer must be contiguous for trtllm-gen backend.")
+
+    check_shape_dtype_device(block_tables, None, torch.int32, device, "block_tables")
+    if not block_tables.is_contiguous():
+        block_tables = block_tables.contiguous()
+
+    check_shape_dtype_device(seq_lens, (batch_size,), torch.int32, device, "seq_lens")
+    if not seq_lens.is_contiguous():
+        seq_lens = seq_lens.contiguous()
+
+    if cum_seq_lens_q is not None:
+        check_shape_dtype_device(
+            cum_seq_lens_q, None, torch.int32, device, "cum_seq_lens_q"
+        )
+        if cum_seq_lens_q.ndim != 1:
+            raise ValueError(
+                "cum_seq_lens_q must be a 1D tensor for trtllm-gen backend, "
+                f"got ndim={cum_seq_lens_q.ndim}."
+            )
+        if not cum_seq_lens_q.is_contiguous():
+            cum_seq_lens_q = cum_seq_lens_q.contiguous()
+
+    if sparse_mla_top_k_lens is not None:
+        if cum_seq_lens_q is None and sparse_mla_top_k_lens.ndim == 2:
+            check_shape_dtype_device(
+                sparse_mla_top_k_lens,
+                (batch_size, query.size(1)),
+                torch.int32,
+                device,
+                "sparse_mla_top_k_lens",
+            )
+            sparse_mla_top_k_lens = sparse_mla_top_k_lens.reshape(-1)
+        else:
+            check_shape_dtype_device(
+                sparse_mla_top_k_lens,
+                (query_flat.size(0),),
+                torch.int32,
+                device,
+                "sparse_mla_top_k_lens",
+            )
+        if not sparse_mla_top_k_lens.is_contiguous():
+            sparse_mla_top_k_lens = sparse_mla_top_k_lens.contiguous()
+
+    sink = _normalize_optional_mla_sink(sinks, "trtllm-gen")
+    if sink is not None:
+        check_shape_dtype_device(sink, (num_qo_heads,), torch.float32, device, "sinks")
+
+    if lse is not None:
+        check_shape_dtype_device(
+            lse, (query_flat.size(0), num_qo_heads), torch.float32, device, "lse"
+        )
+
+    for name, scale in (("bmm1_scale", bmm1_scale), ("bmm2_scale", bmm2_scale)):
+        if isinstance(scale, torch.Tensor):
+            if (
+                scale.dtype != torch.float32
+                or scale.device != device
+                or scale.numel() != 1
+            ):
+                raise ValueError(
+                    f"{name} must be a single-element float32 tensor on {device}."
+                )
+    if isinstance(bmm1_scale, torch.Tensor) and not bmm1_scale.is_contiguous():
+        bmm1_scale = bmm1_scale.contiguous()
+    if isinstance(bmm2_scale, torch.Tensor) and not bmm2_scale.is_contiguous():
+        bmm2_scale = bmm2_scale.contiguous()
+
+    return (
+        block_tables,
+        seq_lens,
+        cum_seq_lens_q,
+        sparse_mla_top_k_lens,
+        sink,
+        bmm1_scale,
+        bmm2_scale,
+    )
+
+
+def _ensure_tma_aligned_query(query_flat: torch.Tensor) -> torch.Tensor:
+    """Return a 16-byte-aligned query view with TMA-valid non-innermost strides."""
+    elem_size = query_flat.element_size()
+    tma_ok = (
+        query_flat.data_ptr() % 16 == 0
+        and query_flat.stride(1) > 0
+        and (query_flat.stride(1) * elem_size) % 16 == 0
+        and (query_flat.size(0) <= 1 or query_flat.stride(0) > 0)
+        and (query_flat.stride(0) * elem_size) % 16 == 0
+    )
+    if tma_ok:
+        return query_flat
+    if query_flat.is_contiguous():
+        return query_flat.clone()
+    return query_flat.contiguous()
 
 
 @functools.lru_cache(maxsize=1)
@@ -511,6 +663,8 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                 self.device,
                 "sinks",
             )
+            if not sinks.is_contiguous():
+                sinks = sinks.contiguous()
 
         resolved_bmm1_scale = self._bmm1_scale if bmm1_scale is None else bmm1_scale
         resolved_bmm2_scale = self._bmm2_scale if bmm2_scale is None else bmm2_scale
@@ -640,7 +794,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         )
         backend.kv_cache = kv_cache
         backend._qk_nope_head_dim = qk_nope_head_dim
-        backend.sinks = sinks
+        backend.sinks = _normalize_optional_mla_sink(sinks, "trtllm-gen")
         backend.skip_softmax_threshold_scale_factor = (
             skip_softmax_threshold_scale_factor
         )
@@ -649,6 +803,9 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         backend.lse = lse
         backend.return_lse_base = return_lse_base
         return backend
+
+    def _writes_lse(self) -> bool:
+        return self.return_lse or self.lse is not None
 
     # Shared callable execution
     # Used by the autotuner and directly by functional ragged calls via
@@ -700,7 +857,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                 raise ValueError(
                     "max_q_len is required for ragged TRTLLM-GEN execution"
                 )
-            if self.return_lse:
+            if self._writes_lse():
                 raise NotImplementedError(
                     "trtllm-gen MLA does not support return_lse/lse with cum_seq_lens_q"
                 )
@@ -708,7 +865,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             num_qo_heads = query.size(1)
             query_flat = query
 
-        if self.return_lse:
+        if self._writes_lse():
             lse_shape = (batch_size * max_q_len, num_qo_heads)
             # Reuse caller's lse when its shape matches the current input
             # (final dispatcher call); otherwise allocate fresh for the
@@ -720,10 +877,49 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         else:
             lse = None
 
+        (
+            block_tables,
+            seq_lens,
+            cum_seq_lens_q,
+            sparse_mla_top_k_lens,
+            sink,
+            bmm1_scale,
+            bmm2_scale,
+        ) = _validate_trtllm_gen_functional_inputs(
+            query=query,
+            query_flat=query_flat,
+            kv_cache=self.kv_cache,
+            workspace_buffer=self._workspace_buffer,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            batch_size=batch_size,
+            num_qo_heads=num_qo_heads,
+            sinks=self.sinks,
+            bmm1_scale=self._bmm1_scale,
+            bmm2_scale=self._bmm2_scale,
+            cum_seq_lens_q=cum_seq_lens_q,
+            sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+            lse=lse,
+        )
+
+        # Empty requests (B == 0, Q == 0, or total_q == 0) must never enter the
+        # native C++ grid scheduler, where zero base CTAs would divide by zero.
+        if batch_size == 0 or max_q_len == 0 or query_flat.size(0) == 0:
+            return out
+
         padded_heads = _trtllm_gen_sparse_mla_padded_heads(
             num_qo_heads, self._sparse_mla_top_k
         )
         needs_head_pad = padded_heads != num_qo_heads
+        # Native TMA output descriptors and split-KV reduction assume packed,
+        # 16-byte-aligned output strides; stage non-contiguous or misaligned
+        # views independently of head padding so adjacent storage is never
+        # overwritten and caller object identity is preserved.
+        needs_out_staging = (
+            needs_head_pad
+            or not out.is_contiguous()
+            or (out.numel() > 0 and out.data_ptr() % 16 != 0)
+        )
 
         required_counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
             batch_size, padded_heads, self._sm_count
@@ -771,11 +967,6 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                 device=query_flat.device,
             )
             query_exec[:, :num_qo_heads, :].copy_(query_flat)
-            out_exec = torch.empty(
-                out.shape[:-2] + (padded_heads, out.shape[-1]),
-                dtype=out.dtype,
-                device=out.device,
-            )
             lse_exec = (
                 torch.empty(
                     (lse.size(0), padded_heads),
@@ -785,23 +976,32 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                 if lse is not None
                 else None
             )
-            sinks_exec = self.sinks
-            if (
-                isinstance(self.sinks, torch.Tensor)
-                and self.sinks.ndim == 1
-                and self.sinks.shape[0] == num_qo_heads
-            ):
+            if sink is not None:
                 sinks_exec = torch.zeros(
                     (padded_heads,),
-                    dtype=self.sinks.dtype,
-                    device=self.sinks.device,
+                    dtype=sink.dtype,
+                    device=sink.device,
                 )
-                sinks_exec[:num_qo_heads].copy_(self.sinks)
+                sinks_exec[:num_qo_heads].copy_(sink)
+            else:
+                sinks_exec = None
         else:
-            query_exec = query_flat
-            out_exec = out
+            query_exec = _ensure_tma_aligned_query(query_flat)
             lse_exec = lse
-            sinks_exec = self.sinks
+            sinks_exec = (
+                None
+                if sink is None
+                else (sink if sink.is_contiguous() else sink.contiguous())
+            )
+
+        if needs_out_staging:
+            out_exec = torch.empty(
+                out.shape[:-2] + (padded_heads, out.shape[-1]),
+                dtype=out.dtype,
+                device=out.device,
+            )
+        else:
+            out_exec = out
 
         self._execute(
             query=query_exec,
@@ -812,8 +1012,8 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             batch_size=batch_size,
             max_q_len=max_q_len,
             counter_buffer=counter_buffer,
-            bmm1_scale=self._bmm1_scale,
-            bmm2_scale=self._bmm2_scale,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=bmm2_scale,
             sinks=sinks_exec,
             cum_seq_lens_q=cum_seq_lens_q,
             skip_softmax_threshold_scale_factor=self.skip_softmax_threshold_scale_factor,
@@ -821,10 +1021,10 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             lse_base_e=self.return_lse_base == "basee",
             sparse_mla_top_k_lens=sparse_mla_top_k_lens,
         )
-        if needs_head_pad:
+        if needs_out_staging:
             out.copy_(out_exec[..., :num_qo_heads, :])
-            if lse is not None and lse_exec is not None:
-                lse.copy_(lse_exec[:, :num_qo_heads])
+        if needs_head_pad and lse is not None and lse_exec is not None:
+            lse.copy_(lse_exec[:, :num_qo_heads])
         return out
 
     def _execute(
@@ -915,6 +1115,22 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             )
             if not out.is_contiguous():
                 return []
+            return [-1]
+        query = inputs[0]
+        if query.ndim == 4 and self._writes_lse():
+            padded_heads = _trtllm_gen_sparse_mla_padded_heads(
+                query.size(2), self._sparse_mla_top_k
+            )
+            workspace_bytes = (
+                self._workspace_buffer.numel() * self._workspace_buffer.element_size()
+            )
+            if (
+                _trtllm_gen_mla_lse_workspace_bytes(
+                    query.size(0), padded_heads, query.size(1)
+                )
+                > workspace_bytes
+            ):
+                return []
         return [-1]
 
     def get_cache_key_extras(self, inputs):
@@ -922,13 +1138,10 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             return ("planned", self._planned_tuning_key)
 
         q, _, _, out = inputs[:4]
-        sinks_key: Optional[tuple]
-        if self.sinks is None:
-            sinks_key = None
-        elif isinstance(self.sinks, torch.Tensor):
-            sinks_key = (tuple(self.sinks.shape), self.sinks.dtype)
-        else:
-            sinks_key = tuple((tuple(t.shape), t.dtype) for t in self.sinks)
+        sink = _normalize_optional_mla_sink(self.sinks, "trtllm-gen")
+        sinks_key: Optional[tuple] = (
+            None if sink is None else (tuple(sink.shape), sink.dtype)
+        )
         return (
             q.dtype,
             self.kv_cache.dtype,
@@ -954,8 +1167,9 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             ),
             sinks_key,
             self.skip_softmax_threshold_scale_factor,
-            self.return_lse,
+            self._writes_lse(),
             len(inputs) == 5,
+            bool(self._use_fp16_softmax),
         )
 
     def __hash__(self):
@@ -1054,6 +1268,10 @@ def _trtllm_gen_mla_incompatibility_reason(
     causal: bool = True,
     max_q_len: int = 1,
     sparse_mla_top_k: int = 0,
+    kv_lora_rank: Optional[int] = None,
+    qk_rope_head_dim: Optional[int] = None,
+    q_dtype: Optional[torch.dtype] = None,
+    kv_dtype: Optional[torch.dtype] = None,
 ) -> Optional[str]:
     """Native restrictions shared by functional selection and wrapper planning.
 
@@ -1069,6 +1287,29 @@ def _trtllm_gen_mla_incompatibility_reason(
             "trtllm-gen MLA decode does not support 64 < num_heads_q < 128; "
             f"got num_heads_q={num_heads_q}."
         )
+    if sparse_mla_top_k > 0:
+        if (
+            kv_lora_rank is not None
+            and qk_rope_head_dim is not None
+            and (kv_lora_rank, qk_rope_head_dim) not in _SUPPORTED_SPARSE_MLA_DIMENSIONS
+        ):
+            return (
+                "trtllm-gen sparse MLA requires (kv_lora_rank, qk_rope_head_dim) in "
+                f"{sorted(_SUPPORTED_SPARSE_MLA_DIMENSIONS)}, got "
+                f"({kv_lora_rank}, {qk_rope_head_dim})."
+            )
+        if (
+            q_dtype is not None
+            and kv_dtype is not None
+            and (
+                q_dtype != kv_dtype
+                or q_dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+            )
+        ):
+            return (
+                "trtllm-gen sparse MLA requires matching bfloat16 or float8_e4m3fn "
+                f"query and KV tensors, got q_dtype={q_dtype} and kv_dtype={kv_dtype}."
+            )
     if block_size not in (32, 64):
         return f"trtllm-gen requires block_size in (32, 64), got {block_size}"
     return None

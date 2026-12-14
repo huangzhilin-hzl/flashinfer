@@ -4884,7 +4884,8 @@ def test_sparse_mla_sm120_envelope_consistency(
         call()
         torch.cuda.synchronize()
     else:
-        with pytest.raises(RuntimeError, match="sparse-MLA"):
+        expected_msg = "unsupported tokens/heads" if num_heads > 128 else "sparse-MLA"
+        with pytest.raises(RuntimeError, match=expected_msg):
             call()
 
 

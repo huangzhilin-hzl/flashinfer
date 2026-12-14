@@ -1,11 +1,32 @@
 """Shared internal MLA utilities without backend dependencies."""
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import List, Optional, Tuple, Union
 
 import torch
 
 from ..utils import _check_block_tables_shape
+
+
+def _normalize_optional_mla_sink(
+    sinks: Optional[Union[List[torch.Tensor], Tuple[torch.Tensor, ...], torch.Tensor]],
+    backend_name: str,
+) -> Optional[torch.Tensor]:
+    if sinks is None:
+        return None
+    if isinstance(sinks, (list, tuple)):
+        if len(sinks) != 1:
+            raise ValueError(
+                f"{backend_name} expects sinks to be a single tensor or a "
+                f"length-1 list/tuple; got len={len(sinks)}."
+            )
+        sinks = sinks[0]
+    if not isinstance(sinks, torch.Tensor):
+        raise TypeError(
+            f"{backend_name} expects sinks to be a torch.Tensor or a "
+            f"length-1 list/tuple of torch.Tensor; got {type(sinks).__name__}."
+        )
+    return sinks
 
 
 def _round_to_seq_len_bucket(x: int) -> int:

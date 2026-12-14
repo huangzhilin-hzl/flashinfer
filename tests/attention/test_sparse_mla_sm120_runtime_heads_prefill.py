@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -423,20 +425,24 @@ def test_sm120_fp8_prefill_runtime_heads_cuda_graph_replay(heads: int) -> None:
     d_qk, d_v = 576, 512
     s_kv = num_blocks * page_size
 
+    # Use high-contrast KV rows and sinks near log(topk) so input mutations
+    # shift outputs and LSE well beyond FP8 tolerances.
     kv_bf16 = (
         torch.randn(num_blocks, page_size, 1, d_qk, device=device, dtype=torch.bfloat16)
-        / 10.0
-    ).clamp(-1, 1)
+        * 0.8
+    ).clamp(-2, 2)
     kv_cache = quantize_kv_dsv3_2(kv_bf16)
     kv_dequant = dequantize_kv_dsv3_2(kv_cache)
 
     q = (
-        torch.randn(num_tokens, heads, d_qk, device=device, dtype=torch.bfloat16) / 10.0
-    ).clamp(-1, 1)
+        torch.randn(num_tokens, heads, d_qk, device=device, dtype=torch.bfloat16) * 0.8
+    ).clamp(-2, 2)
     indices = torch.randint(
         0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
     )
-    sink = torch.randn(heads, device=device, dtype=torch.float32) * 0.5
+    sink = torch.full(
+        (heads,), math.log(topk), device=device, dtype=torch.float32
+    ) + torch.linspace(-0.5, 0.5, heads, device=device, dtype=torch.float32)
     sm_scale = d_qk**-0.5
 
     wrapper = SparseMLASm120Wrapper(d_v=d_v)
@@ -458,22 +464,167 @@ def test_sm120_fp8_prefill_runtime_heads_cuda_graph_replay(heads: int) -> None:
     assert torch.equal(out, eager_out)
     assert torch.equal(lse, eager_lse)
 
-    # Mutate Q in place and verify replay tracks the new input.
+    # Mutate Q, indices, and sink in place; verify fresh eager differs
+    # substantially from the pre-mutation outputs, replay matches fresh eager
+    # bit-for-bit, and fresh eager matches the FP32 numerical reference.
     q.copy_(
         (
             torch.randn(num_tokens, heads, d_qk, device=device, dtype=torch.bfloat16)
-            / 10.0
-        ).clamp(-1, 1)
+            * 0.8
+        ).clamp(-2, 2)
     )
+    indices.copy_(
+        torch.randint(0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32)
+    )
+    sink.add_(1.5)
+
+    fresh_out = torch.empty_like(out)
+    fresh_lse = torch.empty_like(lse)
+    wrapper.run(
+        q, kv_cache, indices, fresh_out, sm_scale, attn_sink=sink, out_lse=fresh_lse
+    )
+    torch.cuda.synchronize()
+    assert (fresh_out.float() - eager_out.float()).abs().max().item() > 0.15
+    assert (fresh_lse - eager_lse).abs().max().item() > 0.5
+
     out.fill_(float("nan"))
     lse.fill_(float("nan"))
     graph.replay()
     torch.cuda.synchronize()
+    assert torch.equal(out, fresh_out)
+    assert torch.equal(lse, fresh_lse)
+
     ref_out, ref_lse = _ref_sparse_attn(
         q, kv_dequant, indices, sm_scale, d_v, attn_sink=sink
     )
-    torch.testing.assert_close(out, ref_out, atol=6e-2, rtol=6e-2)
-    torch.testing.assert_close(lse, ref_lse, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(fresh_out, ref_out, atol=8e-2, rtol=8e-2)
+    torch.testing.assert_close(fresh_lse, ref_lse, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize(
+    "family,heads",
+    [
+        ("dsv3_2", 3),
+        ("dsv3_2", 24),
+        ("dsv3_2", 96),
+        ("dsv4", 24),
+        ("dsv4", 96),
+        ("glm53_nope", 13),
+        ("glm53_nope", 96),
+        ("dsv4_1", 13),
+        ("dsv4_1", 96),
+    ],
+)
+def test_sm120_fp8_prefill_runtime_heads_structured_sink_sensitivity(
+    family: str, heads: int
+) -> None:
+    """Zero Q + constant V + structured sinks near log(K) make sink omission fail loudly."""
+    device = torch.device("cuda")
+    num_tokens, topk, page_size, num_blocks = 65, 128, 64, 4
+    s_kv = num_blocks * page_size
+    d_qk, d_v = (576, 512) if family == "dsv3_2" else (512, 512)
+    kv_bf16 = torch.full(
+        (num_blocks, page_size, 1, d_qk), 0.5, device=device, dtype=torch.bfloat16
+    )
+    if family == "dsv3_2":
+        kv_cache = quantize_kv_dsv3_2(kv_bf16)
+        kv_dequant = dequantize_kv_dsv3_2(kv_cache)
+        wrapper = SparseMLASm120Wrapper(d_v=d_v)
+    elif family == "dsv4":
+        kv_cache = quantize_kv_dsv4(kv_bf16)
+        kv_dequant = dequantize_kv_dsv4(kv_cache)
+        wrapper = SparseMLASm120Wrapper(d_v=d_v)
+    elif family == "glm53_nope":
+        packed = quantize_kv_glm53_nope(kv_bf16)
+        kv_cache = packed[..., :528].contiguous()
+        kv_dequant = dequantize_kv_dsv3_2(packed)[..., :512]
+        wrapper = SparseMLASm120Wrapper(d_v=d_v, kv_scale_format="arbitrary_fp32")
+    else:  # dsv4_1
+        kv_cache = quantize_kv_dsv4_1(kv_bf16)
+        kv_dequant = dequantize_kv_dsv4_1(kv_cache)
+        wrapper = SparseMLASm120Wrapper(
+            d_v=d_v, kv_scale_format="ue8m0_g32", compute_precision="fp8"
+        )
+
+    q = torch.zeros((num_tokens, heads, d_qk), device=device, dtype=torch.bfloat16)
+    indices = (
+        torch.arange(topk, device=device, dtype=torch.int32)
+        .unsqueeze(0)
+        .expand(num_tokens, topk)
+        .contiguous()
+    )
+    assert s_kv >= topk
+    # Pattern spans 50/50 split (log(K)), strong finite sink (100.0), negligible
+    # sink (-100.0), and both infinities.
+    pattern = [math.log(topk), 100.0, -100.0, float("-inf"), float("inf")]
+    sink = torch.tensor(
+        [pattern[h % len(pattern)] for h in range(heads)],
+        device=device,
+        dtype=torch.float32,
+    )
+    sm_scale = d_qk**-0.5
+
+    out = torch.full(
+        (num_tokens, heads, d_v), float("nan"), device=device, dtype=torch.bfloat16
+    )
+    lse = wrapper.run(
+        q, kv_cache, indices, out, sm_scale, attn_sink=sink, return_lse=True
+    )
+    assert not torch.isnan(out).any()
+    assert not torch.isnan(lse).any()
+
+    ref_no_sink_out, ref_no_sink_lse = _ref_sparse_attn(
+        q, kv_dequant, indices, sm_scale, d_v, attn_sink=None
+    )
+    # Head 0 has sink = log(K): exact 50/50 split -> out ≈ 0.25, lse ≈ log2(2*K).
+    # Omitting the sink would give out = 0.5 and lse = log2(K) (errors 0.25 and 1.0).
+    expected_out_h0 = 0.5 * topk / (topk + math.exp(math.log(topk)))
+    expected_lse_h0 = math.log2(2 * topk)
+    assert abs(expected_out_h0 - float(ref_no_sink_out[0, 0, 0])) > 0.2
+    assert abs(expected_lse_h0 - float(ref_no_sink_lse[0, 0])) > 0.9
+    torch.testing.assert_close(
+        out[:, 0, :].float(),
+        torch.full((num_tokens, d_v), expected_out_h0, device=device),
+        atol=3e-2,
+        rtol=3e-2,
+    )
+    torch.testing.assert_close(
+        lse[:, 0],
+        torch.full((num_tokens,), expected_lse_h0, device=device),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    # Head 1 has finite sink = 100.0: zero output and finite base-2 LSE ≈ 100 * log2(e).
+    torch.testing.assert_close(
+        out[:, 1, :].float(),
+        torch.zeros((num_tokens, d_v), device=device),
+        atol=1e-3,
+        rtol=0.0,
+    )
+    assert torch.isfinite(lse[:, 1]).all()
+    torch.testing.assert_close(
+        lse[:, 1],
+        torch.full((num_tokens,), 100.0 / math.log(2.0), device=device),
+        atol=5e-2,
+        rtol=1e-3,
+    )
+    # Head 2 has sink = -100.0 (negligible): matches no-sink output and LSE.
+    torch.testing.assert_close(
+        out[:, 2, :], ref_no_sink_out[:, 2, :], atol=3e-2, rtol=3e-2
+    )
+    torch.testing.assert_close(lse[:, 2], ref_no_sink_lse[:, 2], atol=2e-2, rtol=2e-2)
+    if heads >= 4:
+        # Head 3 has sink = -inf: matches no-sink output and LSE.
+        torch.testing.assert_close(
+            out[:, 3, :], ref_no_sink_out[:, 3, :], atol=3e-2, rtol=3e-2
+        )
+        torch.testing.assert_close(
+            lse[:, 3], ref_no_sink_lse[:, 3], atol=2e-2, rtol=2e-2
+        )
+    if heads >= 5:
+        # Head 4 has sink = +inf: zero output and +inf LSE.
+        assert torch.count_nonzero(out[:, 4, :]).item() == 0
+        assert torch.isposinf(lse[:, 4]).all()
 
 
 def test_sm120_compiled_candidates_report_runtime_heads_prefill() -> None:
@@ -898,6 +1049,7 @@ def test_sm120_trtllm_batch_decode_sparse_mla_dsv4_accepts_96_heads(
         sparse_indices=indices,
         swa_topk_lens=lengths,
         bmm1_scale=sm_scale,
+        kv_layout="NHD",
         kv_cache_format=kv_cache_format,
         backend="sparse",
     )
