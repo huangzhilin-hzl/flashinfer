@@ -1,0 +1,37 @@
+csrc/fmhaReduction.cu
+  s_00dae23c1baa6f::t_946d17a04b91d2 89-91,93-94
+flashinfer/mla/_batch_mla/_backends/cute_dsl_monolithic_backend.py
+  s_00dae23c1baa6f::t_7d517021501d7f 16,25,27,506
+flashinfer/mla/_batch_mla/_backends/trtllm_gen_backend.py
+  s_00dae23c1baa6f::t_bba66022d4e63a 59-83,87,111,114,162,176,178-179,181-184,187-189,191-193,213,666-673,802-807,881,890-895,902,905,926,943,946-947,1162-1163,1169
+flashinfer/mla/_core.py
+  s_00dae23c1baa6f::t_d27bbe0b021477 2963,3586,6893,7127
+include/flashinfer/trtllm/fmha/fmhaKernels.cuh
+  s_f46a6987eb8294::t_3f91ffe309ac51 763-764
+tests/cpu/attention/test_sparse_mla_non_pow2_heads.py
+  s_f46a6987eb8294::t_a7d62c1609e83a 638-650,855-923,925-928,1087-1088,1096,1099,1101-1108,1266-1320
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ad8ebe22588fd3f3b470009d421a294bb08a3c4e",
+  "prompts": {},
+  "sessions": {
+    "s_00dae23c1baa6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-bb22-7b52-8230-eed52b328dd1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_f46a6987eb8294": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-b3b3-7eb0-84cb-314362ef9456",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
