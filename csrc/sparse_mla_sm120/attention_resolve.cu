@@ -199,8 +199,8 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
     TVM_FFI_ICHECK(!inline_scale || mt == ModelType::DSV4_1_INLINE ||
                    m.page_stride_bytes == size_t(m.page_size) * m.row_stride_bytes)
         << "inline prefill requires contiguous pages";
-    TVM_FFI_ICHECK(has_prefill_heads(mt, m.variant, m.heads))
-        << "unsupported sparse-MLA prefill heads";
+    const int specialized_heads = resolve_prefill_heads(mt, m.variant, m.heads);
+    TVM_FFI_ICHECK(specialized_heads >= 0) << "unsupported sparse-MLA prefill heads";
     if (m.variant == 1) {
       TVM_FFI_ICHECK(!dual || is_dsv41(mt)) << "unsupported SG dual cache";
       p.implementation = m.extra_fp4 ? Implementation::MixedCache : Implementation::SG;
@@ -218,13 +218,13 @@ ExecutionPlan resolve_attention(const AttentionMetadata& m, NumericRoute request
       if (mt == ModelType::DSV4 && (dual || m.topk <= 256)) p.numeric = NumericRoute::QkBF16PvFP8;
       TVM_FFI_ICHECK(requested != NumericRoute::FP8 || p.numeric == NumericRoute::FP8)
           << "explicit FP8 forbids hybrid numerical route";
-      p.head_blocks = m.heads <= 16 ? 1 : m.heads / 32;
+      p.head_blocks = m.heads <= 16 ? 1 : (m.heads + 31) / 32;
     }
     p.cpb = 1;
     p.chunk_capacity = (m.topk + 63) / 64 + (m.extra_topk + 63) / 64;
     p.active_splits = 1;
     p.merge = Merge::Direct;
-    p.specialized_heads = m.heads;
+    p.specialized_heads = specialized_heads;
 #define RES(M)                          \
   case ModelType::M:                    \
     prefill_resources<ModelType::M>(p); \

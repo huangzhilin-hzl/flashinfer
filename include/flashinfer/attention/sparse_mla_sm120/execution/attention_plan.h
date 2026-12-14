@@ -47,16 +47,38 @@ PrefillLaunchResult visit_prefill_heads(int heads, F&& call) {
     HEAD(128)
   }
 #undef HEAD
+  // Runtime-head-count instantiation (NUM_HEADS == 0) covers all remaining
+  // 1 <= heads <= DecodeMaxHeads for SG and MG prefill; swapAB stays {64, 128}.
+  if constexpr (sg && inline_scale) {
+    if (heads >= 1 && heads < 16) return call(std::integral_constant<int, 0>{});
+  }
+  if constexpr (Variant == 2 && inline_scale) {
+    if (heads > 16 && heads <= DecodeMaxHeads) return call(std::integral_constant<int, 0>{});
+  }
+  if constexpr ((sg && (is_dsv41(MT) || MT == ModelType::DOTS3_SWA)) ||
+                (mg && MT == ModelType::DSV4)) {
+    if (heads >= 1 && heads <= DecodeMaxHeads) return call(std::integral_constant<int, 0>{});
+  }
   return false;
 }
 
-inline bool has_prefill_heads(ModelType model, int variant, int heads) {
-  auto present = [](auto) { return true; };
-#define MODEL(M)                                                                             \
-  case ModelType::M:                                                                         \
-    if (variant == 1) return visit_prefill_heads<ModelType::M, 1>(heads, present).supported; \
-    if (variant == 4) return visit_prefill_heads<ModelType::M, 4>(heads, present).supported; \
-    return visit_prefill_heads<ModelType::M, 2>(heads, present).supported
+inline int resolve_prefill_heads(ModelType model, int variant, int heads) {
+  int specialized = -1;
+  auto record = [&](auto head) {
+    specialized = decltype(head)::value;
+    return true;
+  };
+#define MODEL(M)                                           \
+  case ModelType::M:                                       \
+    if (variant == 1)                                      \
+      visit_prefill_heads<ModelType::M, 1>(heads, record); \
+    else if (variant == 4)                                 \
+      visit_prefill_heads<ModelType::M, 4>(heads, record); \
+    else if (variant == 3)                                 \
+      visit_prefill_heads<ModelType::M, 3>(heads, record); \
+    else                                                   \
+      visit_prefill_heads<ModelType::M, 2>(heads, record); \
+    return specialized
   switch (model) {
     MODEL(DSV3_2);
     MODEL(DSV4);
@@ -67,7 +89,11 @@ inline bool has_prefill_heads(ModelType model, int variant, int heads) {
     MODEL(DSV4_1_INLINE);
   }
 #undef MODEL
-  return false;
+  return -1;
+}
+
+inline bool has_prefill_heads(ModelType model, int variant, int heads) {
+  return resolve_prefill_heads(model, variant, heads) >= 0;
 }
 
 #define SPARSE_MLA_EXTRA_PAGES(F) F(64) F(32) F(2)

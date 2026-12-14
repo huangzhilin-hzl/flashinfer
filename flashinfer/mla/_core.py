@@ -6518,6 +6518,7 @@ def _mla_with_kv_cache_impl(
             block_size=block_size,
             has_var_q=cum_seq_lens_q is not None,
             lse_requested=return_lse or lse is not None,
+            sparse_mla_top_k=sparse_mla_top_k,
         )
 
         if skip_softmax_threshold_scale_factor is not None and sparse_mla_top_k != 0:

@@ -719,12 +719,21 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         else:
             lse = None
 
+        padded_heads = _trtllm_gen_sparse_mla_padded_heads(
+            num_qo_heads, self._sparse_mla_top_k
+        )
+        needs_head_pad = padded_heads != num_qo_heads
+
+        required_counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
+            batch_size, padded_heads, self._sm_count
+        )
         counter_buffer = multi_ctas_kv_counter_buffer
-        if counter_buffer is None:
+        if counter_buffer is None or (
+            needs_head_pad
+            and counter_buffer.numel() * counter_buffer.element_size()
+            < required_counter_bytes
+        ):
             counter_buffer = self._multi_ctas_kv_counter_buffer
-            required_counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
-                batch_size, num_qo_heads, self._sm_count
-            )
             counter_buffer_bytes = (
                 0
                 if counter_buffer is None
@@ -733,15 +742,55 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             if counter_buffer is None or counter_buffer_bytes < required_counter_bytes:
                 counter_buffer = _get_trtllm_gen_multi_ctas_kv_counter_buffer(
                     batch_size,
-                    num_qo_heads,
+                    padded_heads,
                     self._sm_count,
                     query.device,
                 )
                 self._multi_ctas_kv_counter_buffer = counter_buffer
+
+        if needs_head_pad:
+            query_exec = torch.zeros(
+                (query_flat.size(0), padded_heads, query_flat.size(2)),
+                dtype=query_flat.dtype,
+                device=query_flat.device,
+            )
+            query_exec[:, :num_qo_heads, :].copy_(query_flat)
+            out_exec = torch.empty(
+                out.shape[:-2] + (padded_heads, out.shape[-1]),
+                dtype=out.dtype,
+                device=out.device,
+            )
+            lse_exec = (
+                torch.empty(
+                    (lse.size(0), padded_heads),
+                    dtype=lse.dtype,
+                    device=lse.device,
+                )
+                if lse is not None
+                else None
+            )
+            sinks_exec = self.sinks
+            if (
+                isinstance(self.sinks, torch.Tensor)
+                and self.sinks.ndim == 1
+                and self.sinks.shape[0] == num_qo_heads
+            ):
+                sinks_exec = torch.zeros(
+                    (padded_heads,),
+                    dtype=self.sinks.dtype,
+                    device=self.sinks.device,
+                )
+                sinks_exec[:num_qo_heads].copy_(self.sinks)
+        else:
+            query_exec = query_flat
+            out_exec = out
+            lse_exec = lse
+            sinks_exec = self.sinks
+
         self._execute(
-            query=query_flat,
+            query=query_exec,
             kv_cache=self.kv_cache,
-            out=out,
+            out=out_exec,
             block_tables=block_tables,
             seq_lens=seq_lens,
             batch_size=batch_size,
@@ -749,13 +798,17 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             counter_buffer=counter_buffer,
             bmm1_scale=self._bmm1_scale,
             bmm2_scale=self._bmm2_scale,
-            sinks=self.sinks,
+            sinks=sinks_exec,
             cum_seq_lens_q=cum_seq_lens_q,
             skip_softmax_threshold_scale_factor=self.skip_softmax_threshold_scale_factor,
-            lse=lse,
+            lse=lse_exec,
             lse_base_e=self.return_lse_base == "basee",
             sparse_mla_top_k_lens=sparse_mla_top_k_lens,
         )
+        if needs_head_pad:
+            out.copy_(out_exec[..., :num_qo_heads, :])
+            if lse is not None and lse_exec is not None:
+                lse.copy_(lse_exec[:, :num_qo_heads])
         return out
 
     def _execute(
@@ -960,6 +1013,20 @@ def _check_trtllm_gen_mla_shape(
     return kv_cache
 
 
+def _trtllm_gen_sparse_mla_padded_heads(num_heads_q: int, sparse_mla_top_k: int) -> int:
+    """Return the native head count for TRTLLM-GEN sparse MLA execution.
+
+    Multiples of 8 in (64, 128) — including 96 (3 x Q32), 80/112 (5/7 x Q16),
+    and 72/88/104/120 (9..15 x Q8) — execute natively via multi-tile SwapsMmaAb
+    with zero head padding. Non-multiples of 8 in (64, 128) pad to the next
+    multiple of 32 (96 for 65..95, 128 for 97..127) because the smallest shipped
+    SwapsMmaAb tileSizeQ is 8 and partial tail head CTAs are not supported.
+    """
+    if sparse_mla_top_k > 0 and 64 < num_heads_q < 128 and (num_heads_q % 8) != 0:
+        return ((num_heads_q + 31) // 32) * 32
+    return num_heads_q
+
+
 def _trtllm_gen_mla_incompatibility_reason(
     num_heads_q: int,
     block_size: int,
@@ -968,6 +1035,7 @@ def _trtllm_gen_mla_incompatibility_reason(
     lse_requested: bool = False,
     causal: bool = True,
     max_q_len: int = 1,
+    sparse_mla_top_k: int = 0,
 ) -> Optional[str]:
     """Native restrictions shared by functional selection and wrapper planning.
 
@@ -978,7 +1046,7 @@ def _trtllm_gen_mla_incompatibility_reason(
         return "trtllm-gen supports multi-Q only with causal=True."
     if has_var_q and lse_requested:
         return "trtllm-gen MLA does not support return_lse/lse with cum_seq_lens_q"
-    if 64 < num_heads_q < 128:
+    if 64 < num_heads_q < 128 and sparse_mla_top_k <= 0:
         return (
             "trtllm-gen MLA decode does not support 64 < num_heads_q < 128; "
             f"got num_heads_q={num_heads_q}."

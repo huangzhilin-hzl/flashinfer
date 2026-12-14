@@ -87,8 +87,8 @@ ORDINARY_CANDIDATES = {
     (0, 64, 1024, 64, False): (0, 2, 4),
     (0, 64, 2048, 64, False): (0, 2, 4),
     (0, 256, 2048, 64, False): (),
-    (1, 12, 256, 64, False): (0,),
-    (1, 24, 256, 64, False): (0,),
+    (1, 12, 256, 64, False): (0, 2),
+    (1, 24, 256, 64, False): (0, 2),
     (1, 64, 100, 64, False): (0,),
     (1, 64, 128, 64, True): (0, 3),
     (1, 64, 256, 64, True): (0, 3),
@@ -97,7 +97,7 @@ ORDINARY_CANDIDATES = {
     (1, 64, 512, 64, False): (0, 2),
     (1, 64, 1000, 64, True): (0,),
     (1, 64, 2048, 64, False): (0, 2),
-    (1, 80, 256, 64, False): (0,),
+    (1, 80, 256, 64, False): (0, 2),
     (1, 256, 256, 64, False): (),
     (2, 16, 384, 64, False): (0, 1),
     (3, 32, 2176, 64, False): (0, 2),
@@ -765,7 +765,7 @@ def test_plan_unknown_crossover_keeps_decode(known_crossover) -> None:
 
 def test_plan_arbitrary_num_heads_rides_runtime_h(known_crossover) -> None:
     """Off-grid head counts (runtime-H instantiation) plan to DECODE_SPLITK
-    with the decode-first default (no calibrated crossover entry)."""
+    under the decode-first default at T <= 64 and PREFILL_MG at T > 64."""
     plan_mod, _ = known_crossover
     for num_heads in (12, 24, 80):
         planned = plan_mod.plan(
@@ -781,6 +781,20 @@ def test_plan_arbitrary_num_heads_rides_runtime_h(known_crossover) -> None:
         assert planned is not None
         assert planned.variant is plan_mod.KernelVariant.DECODE_SPLITK
         assert planned.cpb == -1  # no calibrated constants
+        for prefill_tokens in (65, 8192):
+            planned_prefill = plan_mod.plan(
+                prefill_tokens,
+                num_heads,
+                256,
+                _MODEL_TYPE_DSV4,
+                64,
+                False,
+                plan_mod._PREFILL_IMPL_AUTO,
+                torch.device("cpu"),
+            )
+            assert planned_prefill is not None
+            assert planned_prefill.variant is plan_mod.KernelVariant.PREFILL_MG
+            assert planned_prefill.cpb == -1
     # Past the runtime-H ceiling neither envelope serves the shape.
     assert (
         plan_mod.plan(
