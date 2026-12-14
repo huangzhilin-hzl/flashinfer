@@ -1,0 +1,32 @@
+csrc/xqa/barriers.cuh
+  h_65d95dfcbf63bf 404
+csrc/xqa/mha.cu
+  h_65d95dfcbf63bf 84-89,158-168,443-445,686,1557-1558,1562-1564,1852-1854,1862-1864,1880-1882,1971,1973-1975,1977-1980,2032-2040,2045-2052,2079-2091,2198-2202,2222-2224,2261-2263,2447-2448,2455,2457-2461,2464-2467,2477,2653-2666,2672,2675,2708-2709,2728,2733,2741,2744,2769,2816,2853,2859,2866,2894,2896-2899,2908,2915-2917,2925-2927,2936,2940,2952-2953,2959,2966,2974,3054-3077,3136-3147,3161,3249-3251,3256-3261,3262-3268,3269,3274,3276-3321
+csrc/xqa/mha.h
+  h_65d95dfcbf63bf 169-171,222-224
+csrc/xqa/mha_sm90.cu
+  h_65d95dfcbf63bf 35-37,3060-3072,3079-3120,3122-3123
+csrc/xqa/xqa_wrapper.cu
+  h_65d95dfcbf63bf 101-114,136-138,161-163
+flashinfer/jit/xqa.py
+  h_65d95dfcbf63bf 48-75,108,110-114,166-174,181,205,210
+flashinfer/xqa.py
+  h_65d95dfcbf63bf 369-375
+tests/attention/test_xqa_batch_decode.py
+  h_65d95dfcbf63bf 11,12,1334-1791,1792-2055
+tests/jit/test_xqa_mtp_heuristic.py
+  h_65d95dfcbf63bf 262-292
+tests/jit/test_xqa_sm90_spec_dec.py
+  h_65d95dfcbf63bf 1-127
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "014155e2a755866b2e31589181adfcef0ef9caee",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
