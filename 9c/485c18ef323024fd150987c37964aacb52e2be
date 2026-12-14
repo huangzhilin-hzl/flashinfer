@@ -1,0 +1,19 @@
+tests/gemm/test_mm_bf16_cute_dsl_splitk_layout.py
+  s_00dae23c1baa6f::t_a29e945bef4299 25-26,28-31,33-36,418,420-428,430-434,448-449,452,455-458,460,545-619
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9c485c18ef323024fd150987c37964aacb52e2be",
+  "prompts": {},
+  "sessions": {
+    "s_00dae23c1baa6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-bb22-7b52-8230-eed52b328dd1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
