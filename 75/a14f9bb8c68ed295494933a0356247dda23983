@@ -1,0 +1,30 @@
+tests/gemm/test_mm_bf16_cute_dsl_splitk_layout.py
+  s_00dae23c1baa6f::t_a29e945bef4299 25-26,28-31,33-36,418,420-428,430-434,448-449,452,455-458,460,545-619
+  s_f46a6987eb8294::t_6484c6d4a21ce4 1-24,27,32,37-417,419,429,435-447,450-451,453-454,459,461-544,620-621
+flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py
+  s_f46a6987eb8294::t_decb095943da31 74-76,1106-1116,1120-1149,1200,1271,1339-1359,1372-1379
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "75a14f9bb8c68ed295494933a0356247dda23983",
+  "prompts": {},
+  "sessions": {
+    "s_00dae23c1baa6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-bb22-7b52-8230-eed52b328dd1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_f46a6987eb8294": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-b3b3-7eb0-84cb-314362ef9456",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
