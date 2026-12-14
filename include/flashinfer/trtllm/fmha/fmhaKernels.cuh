@@ -760,6 +760,8 @@ class TllmGenFmhaKernel {
       numCtasX *= 2;
       numCtasY /= (numCtasForAllHeadsQ * numCtasPerHeadDim);
     }
+    FLASHINFER_CHECK(numCtasX > 0 && numCtasY > 0 && numCtasZ > 0,
+                     "Invalid launch grid for TRTLLM-GEN FMHA: grid dimensions must be positive.");
 
     // First split the seqLenKv into multiple CTAs if the utilization is not full.
     // The number of Ctas per KV sequence.
@@ -828,8 +830,6 @@ class TllmGenFmhaKernel {
       // waves: shorter CTAs also balance mixed KV lengths. Not for MLA (own rules). Base CTAs
       // must not exceed the counters the launcher allocates: round_up(max(B x Hq, SMs), 8).
       int64_t const baseNumCtas = static_cast<int64_t>(numCtasX) * numCtasY * numCtasZ;
-      FLASHINFER_CHECK(baseNumCtas > 0,
-                       "Invalid launch grid for multi-CTA KV split: baseNumCtas must be positive.");
       int64_t const oneWaveSplits = params.mMultiProcessorCount / baseNumCtas;
       int64_t const numCounters = std::max<int64_t>(
           static_cast<int64_t>(params.mBatchSize) * params.mNumHeadsQ, params.mMultiProcessorCount);

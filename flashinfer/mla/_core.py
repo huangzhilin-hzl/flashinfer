@@ -2960,6 +2960,7 @@ from ._batch_mla._backends.trtllm_gen_backend import (
     _prepare_trtllm_gen_mla_output,
     _trtllm_gen_mla_incompatibility_reason,
     _trtllm_gen_sparse_mla_padded_heads,
+    _trtllm_gen_usable_workspace_bytes,
     _validate_trtllm_gen_functional_inputs,
 )
 from ._batch_mla._backends._fa_common import (
@@ -3582,7 +3583,7 @@ def _compute_mla_decode_buckets(
     cap = 0
     if "trtllm-gen" in runner_names:
         trt_cap = _trtllm_gen_mla_max_supported_batch(
-            workspace_bytes=workspace_bytes,
+            workspace_bytes=_trtllm_gen_usable_workspace_bytes(workspace_buffer),
             q_len=q_len,
             num_heads=num_heads,
             sparse_mla_top_k=sparse_mla_top_k,
@@ -6889,7 +6890,7 @@ def _mla_with_kv_cache_impl(
             if "trtllm-gen" in runner_names:
                 _validate_trtllm_gen_functional_inputs(
                     query=query,
-                    query_flat=query.flatten(0, 1),
+                    num_tokens=0,
                     kv_cache=kv_cache,
                     workspace_buffer=workspace_buffer,
                     block_tables=block_tables,
@@ -7123,7 +7124,7 @@ def _mla_with_kv_cache_impl(
         if query.size(0) == 0:
             _validate_trtllm_gen_functional_inputs(
                 query=query,
-                query_flat=query,
+                num_tokens=0,
                 kv_cache=kv_cache,
                 workspace_buffer=workspace_buffer,
                 block_tables=block_tables,

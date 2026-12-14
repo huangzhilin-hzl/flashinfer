@@ -13,6 +13,7 @@ from ._capabilities import MLAPlanCapabilities
 from ._cute_dsl_common import (
     _BatchMLAPagedAttentionCuteDslBackendBase,
     _CuteDslKernelUnsupportedError,
+    _CuteDslMlaExecutionState,
 )
 
 
@@ -21,7 +22,9 @@ class _BatchMLAPagedAttentionCuteDslMonolithicBackend(
 ):
     """Concrete monolithic CuTe DSL MLA backend."""
 
+    _execution_state: _CuteDslMlaExecutionState
     _profile_lse: Optional[torch.Tensor]
+    _tactic_states: dict[int, _CuteDslMlaExecutionState]
     _lse_scale: float
     return_lse_base: Optional[Literal["basee", "base2"]]
     enable_dcp: bool
@@ -500,7 +503,7 @@ class _BatchMLAPagedAttentionCuteDslMonolithicBackend(
         # for the final invocation.
         lse = self.lse
         lse_scale = 1.0 if self.return_lse_base == "base2" else math.log(2.0)
-        if self.return_lse:
+        if self.return_lse or self.lse is not None:
             expected_numel = query.numel() // query.shape[-1]
             if lse is None or lse.numel() != expected_numel:
                 expected_shape = (

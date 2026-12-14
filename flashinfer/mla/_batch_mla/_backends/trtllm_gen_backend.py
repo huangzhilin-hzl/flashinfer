@@ -56,10 +56,35 @@ def _trtllm_gen_mla_lse_workspace_bytes(
     )
 
 
+def _trtllm_gen_usable_workspace_bytes(workspace_buffer: torch.Tensor) -> int:
+    """Usable bytes after 16-byte base alignment in AlignedAllocator."""
+    total_bytes = workspace_buffer.numel() * workspace_buffer.element_size()
+    if total_bytes == 0:
+        return 0
+    data_ptr_fn = getattr(workspace_buffer, "data_ptr", None)
+    if data_ptr_fn is None:
+        return total_bytes
+    align_pad = (-data_ptr_fn()) % 16
+    return max(0, total_bytes - align_pad)
+
+
+def _validate_trtllm_gen_tensor_scale(
+    name: str,
+    scale: Union[float, torch.Tensor],
+    device: torch.device,
+) -> Union[float, torch.Tensor]:
+    """Validate optional device-side BMM scale tensor and compact strided views."""
+    if not isinstance(scale, torch.Tensor):
+        return scale
+    if scale.dtype != torch.float32 or scale.device != device or scale.numel() != 1:
+        raise ValueError(f"{name} must be a single-element float32 tensor on {device}.")
+    return scale if scale.is_contiguous() else scale.contiguous()
+
+
 def _validate_trtllm_gen_functional_inputs(
     *,
     query: torch.Tensor,
-    query_flat: torch.Tensor,
+    num_tokens: int,
     kv_cache: torch.Tensor,
     workspace_buffer: torch.Tensor,
     block_tables: torch.Tensor,
@@ -83,10 +108,10 @@ def _validate_trtllm_gen_functional_inputs(
 ]:
     """Validate and normalize functional inputs before empty-batch exit or native launch."""
     device = query.device
-    if query_flat.stride(-1) != 1:
+    if query.stride(-1) != 1:
         raise ValueError(
             "query must have unit innermost stride (stride(-1) == 1) "
-            f"for trtllm-gen backend, got stride(-1)={query_flat.stride(-1)}."
+            f"for trtllm-gen backend, got stride(-1)={query.stride(-1)}."
         )
     if kv_cache.stride(-1) != 1:
         raise ValueError(
@@ -134,7 +159,7 @@ def _validate_trtllm_gen_functional_inputs(
         else:
             check_shape_dtype_device(
                 sparse_mla_top_k_lens,
-                (query_flat.size(0),),
+                (num_tokens,),
                 torch.int32,
                 device,
                 "sparse_mla_top_k_lens",
@@ -148,23 +173,24 @@ def _validate_trtllm_gen_functional_inputs(
 
     if lse is not None:
         check_shape_dtype_device(
-            lse, (query_flat.size(0), num_qo_heads), torch.float32, device, "lse"
+            lse, (num_tokens, num_qo_heads), torch.float32, device, "lse"
         )
-
-    for name, scale in (("bmm1_scale", bmm1_scale), ("bmm2_scale", bmm2_scale)):
-        if isinstance(scale, torch.Tensor):
+        if lse.numel() > 0:
+            s0, s1 = lse.stride(0), lse.stride(1)
             if (
-                scale.dtype != torch.float32
-                or scale.device != device
-                or scale.numel() != 1
+                s0 < 0
+                or s1 < 0
+                or (lse.size(0) > 1 and s0 == 0)
+                or (lse.size(1) > 1 and s1 == 0)
             ):
                 raise ValueError(
-                    f"{name} must be a single-element float32 tensor on {device}."
+                    "lse must not use negative or broadcast strides for "
+                    f"trtllm-gen backend, got shape={tuple(lse.shape)} and "
+                    f"strides={tuple(lse.stride())}."
                 )
-    if isinstance(bmm1_scale, torch.Tensor) and not bmm1_scale.is_contiguous():
-        bmm1_scale = bmm1_scale.contiguous()
-    if isinstance(bmm2_scale, torch.Tensor) and not bmm2_scale.is_contiguous():
-        bmm2_scale = bmm2_scale.contiguous()
+
+    bmm1_scale = _validate_trtllm_gen_tensor_scale("bmm1_scale", bmm1_scale, device)
+    bmm2_scale = _validate_trtllm_gen_tensor_scale("bmm2_scale", bmm2_scale, device)
 
     return (
         block_tables,
@@ -184,6 +210,7 @@ def _ensure_tma_aligned_query(query_flat: torch.Tensor) -> torch.Tensor:
         query_flat.data_ptr() % 16 == 0
         and query_flat.stride(1) > 0
         and (query_flat.stride(1) * elem_size) % 16 == 0
+        and query_flat.stride(0) >= 0
         and (query_flat.size(0) <= 1 or query_flat.stride(0) > 0)
         and (query_flat.stride(0) * elem_size) % 16 == 0
     )
@@ -636,17 +663,14 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             raise RuntimeError(
                 "_BatchMLAPagedAttentionTrtllmGenBackend._run() called before _plan()."
             )
-        if isinstance(bmm1_scale, torch.Tensor) or isinstance(bmm2_scale, torch.Tensor):
-            for name, scale in (("bmm1_scale", bmm1_scale), ("bmm2_scale", bmm2_scale)):
-                if isinstance(scale, torch.Tensor):
-                    if (
-                        scale.dtype != torch.float32
-                        or scale.device != self.device
-                        or scale.numel() != 1
-                    ):
-                        raise ValueError(
-                            f"{name} must be a single-element float32 tensor on {self.device}."
-                        )
+        if bmm1_scale is not None:
+            bmm1_scale = _validate_trtllm_gen_tensor_scale(
+                "bmm1_scale", bmm1_scale, self.device
+            )
+        if bmm2_scale is not None:
+            bmm2_scale = _validate_trtllm_gen_tensor_scale(
+                "bmm2_scale", bmm2_scale, self.device
+            )
         if out is None:
             raise ValueError(
                 "out must be provided for trtllm-gen planned backend runs."
@@ -775,6 +799,12 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
     ) -> "_BatchMLAPagedAttentionTrtllmGenBackend":
         """Bind call-local configuration without preparing a wrapper plan."""
         backend = cls(workspace_buffer)
+        bmm1_scale = _validate_trtllm_gen_tensor_scale(
+            "bmm1_scale", bmm1_scale, kv_cache.device
+        )
+        bmm2_scale = _validate_trtllm_gen_tensor_scale(
+            "bmm2_scale", bmm2_scale, kv_cache.device
+        )
         if isinstance(bmm1_scale, torch.Tensor):
             bmm1_scale = _lower_bmm1_scale(bmm1_scale)
         backend._is_planned = False
@@ -848,7 +878,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             batch_size = query.size(0)
             max_q_len = query.size(1)
             num_qo_heads = query.size(2)
-            query_flat = query.flatten(0, 1)
+            num_tokens = batch_size * max_q_len
         else:
             # Core validates offsets and resolves the maximum before dispatch.
             # Keep ragged metadata call-local; uniform tuning profiles must not
@@ -857,16 +887,22 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                 raise ValueError(
                     "max_q_len is required for ragged TRTLLM-GEN execution"
                 )
+            if max_q_len < 0 or (query.size(0) > 0 and max_q_len <= 0):
+                raise ValueError(
+                    "max_q_len must be positive for non-empty ragged "
+                    f"TRTLLM-GEN execution, got max_q_len={max_q_len} "
+                    f"with total_q={query.size(0)}."
+                )
             if self._writes_lse():
                 raise NotImplementedError(
                     "trtllm-gen MLA does not support return_lse/lse with cum_seq_lens_q"
                 )
             batch_size = cum_seq_lens_q.numel() - 1
             num_qo_heads = query.size(1)
-            query_flat = query
+            num_tokens = query.size(0)
 
         if self._writes_lse():
-            lse_shape = (batch_size * max_q_len, num_qo_heads)
+            lse_shape = (num_tokens, num_qo_heads)
             # Reuse caller's lse when its shape matches the current input
             # (final dispatcher call); otherwise allocate fresh for the
             # autotune profile loop (synthetic inputs at bucket batch dims).
@@ -887,7 +923,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             bmm2_scale,
         ) = _validate_trtllm_gen_functional_inputs(
             query=query,
-            query_flat=query_flat,
+            num_tokens=num_tokens,
             kv_cache=self.kv_cache,
             workspace_buffer=self._workspace_buffer,
             block_tables=block_tables,
@@ -904,8 +940,10 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
 
         # Empty requests (B == 0, Q == 0, or total_q == 0) must never enter the
         # native C++ grid scheduler, where zero base CTAs would divide by zero.
-        if batch_size == 0 or max_q_len == 0 or query_flat.size(0) == 0:
+        if batch_size == 0 or num_tokens == 0:
             return out
+
+        query_flat = query.flatten(0, 1) if cum_seq_lens_q is None else query
 
         padded_heads = _trtllm_gen_sparse_mla_padded_heads(
             num_qo_heads, self._sparse_mla_top_k
@@ -1121,14 +1159,14 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             padded_heads = _trtllm_gen_sparse_mla_padded_heads(
                 query.size(2), self._sparse_mla_top_k
             )
-            workspace_bytes = (
-                self._workspace_buffer.numel() * self._workspace_buffer.element_size()
+            usable_workspace_bytes = _trtllm_gen_usable_workspace_bytes(
+                self._workspace_buffer
             )
             if (
                 _trtllm_gen_mla_lse_workspace_bytes(
                     query.size(0), padded_heads, query.size(1)
                 )
-                > workspace_bytes
+                > usable_workspace_bytes
             ):
                 return []
         return [-1]

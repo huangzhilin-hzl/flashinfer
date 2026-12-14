@@ -635,6 +635,19 @@ def test_trtllm_gen_empty_batch_skips_native_and_autotuner(monkeypatch) -> None:
             **extra_kwargs,
         )
         assert ret is out
+    # Non-empty ragged query with max_q_len <= 0 must raise rather than silently skip.
+    for bad_max_q_len in (0, -1):
+        with pytest.raises(ValueError, match="max_q_len must be positive"):
+            runner.forward(
+                [
+                    torch.randn((2, 96, 576), dtype=torch.bfloat16),
+                    torch.zeros((2, 128), dtype=torch.int32),
+                    torch.full((1,), 128, dtype=torch.int32),
+                    torch.empty((2, 96, 512), dtype=torch.bfloat16),
+                ],
+                cum_seq_lens_q=torch.tensor([0, 2], dtype=torch.int32),
+                max_q_len=bad_max_q_len,
+            )
     assert native_calls == 0
 
     # End-to-end _mla_with_kv_cache_impl: neither AutoTuner nor JIT module is invoked.
@@ -839,16 +852,80 @@ def test_trtllm_gen_metadata_compaction_and_stride_validation() -> None:
         captured["cum_seq_lens_q"], torch.tensor([0, 2, 4], dtype=torch.int32)
     )
 
-    # Unsupported innermost Q stride (stride(-1) != 1) must be rejected.
-    q_bad_inner = torch.randn((1, 1, 96, 576 * 2), dtype=torch.bfloat16)[..., ::2]
-    assert q_bad_inner.stride(-1) == 2
-    with pytest.raises(ValueError, match="unit innermost stride"):
-        runner.forward(
+    # Unsupported innermost Q stride (stride(-1) != 1) must be rejected —
+    # including batch-pitched 4D views and empty 4D views where .flatten(0, 1)
+    # would otherwise silently allocate/reset contiguous strides.
+    for q_bad_inner, shape_bt, shape_sl, shape_out in (
+        (
+            torch.randn((1, 1, 96, 576 * 2), dtype=torch.bfloat16)[..., ::2],
+            (1, 1, 128),
+            (1,),
+            (1, 1, 96, 512),
+        ),
+        (
+            torch.randn((2, 3, 96, 576 * 2), dtype=torch.bfloat16)[:, :2, :, ::2],
+            (2, 2, 128),
+            (2,),
+            (2, 2, 96, 512),
+        ),
+        (
+            torch.empty((0, 2, 96, 576 * 2), dtype=torch.bfloat16)[..., ::2],
+            (0, 2, 128),
+            (0,),
+            (0, 2, 96, 512),
+        ),
+    ):
+        assert q_bad_inner.stride(-1) == 2
+        with pytest.raises(ValueError, match="unit innermost stride"):
+            runner.forward(
+                [
+                    q_bad_inner,
+                    torch.zeros(shape_bt, dtype=torch.int32),
+                    torch.full(shape_sl, 128, dtype=torch.int32),
+                    torch.empty(shape_out, dtype=torch.bfloat16),
+                ]
+            )
+
+    # Non-float32 tensor bmm1_scale must be rejected in from_functional BEFORE
+    # _lower_bmm1_scale could silently promote int32 -> float32.
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+
+    with pytest.raises(ValueError, match="bmm1_scale"):
+        trtllm_mod._BatchMLAPagedAttentionTrtllmGenBackend.from_functional(
+            kv_cache=kv_cache,
+            workspace_buffer=torch.zeros(1024, dtype=torch.uint8),
+            sm_count=148,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            max_seq_len=128,
+            sparse_mla_top_k=128,
+            bmm1_scale=torch.tensor(1, dtype=torch.int32),
+            bmm2_scale=1.0,
+            sinks=None,
+            skip_softmax_threshold_scale_factor=None,
+            enable_pdl=False,
+            is_var_seq=False,
+            uses_shared_paged_kv_idx=True,
+            return_lse=False,
+            lse=None,
+        )
+
+    # Broadcast 2D lse must be rejected to prevent concurrent write races.
+    broadcast_lse = torch.empty((1, 96), dtype=torch.float32).expand(4, 96)
+    lse_runner = _make_mock_trtllm_runner(
+        native_run=fake_native_run,
+        kv_cache=kv_cache,
+        return_lse=True,
+        lse=broadcast_lse,
+    )
+    with pytest.raises(ValueError, match="negative or broadcast strides"):
+        lse_runner.forward(
             [
-                q_bad_inner,
-                torch.zeros((1, 1, 128), dtype=torch.int32),
-                torch.full((1,), 128, dtype=torch.int32),
-                torch.empty((1, 1, 96, 512), dtype=torch.bfloat16),
+                torch.randn((2, 2, 96, 576), dtype=torch.bfloat16),
+                torch.zeros((2, 2, 128), dtype=torch.int32),
+                torch.full((2,), 128, dtype=torch.int32),
+                torch.empty((2, 2, 96, 512), dtype=torch.bfloat16),
             ]
         )
 
@@ -1007,7 +1084,8 @@ def test_mla_dynamic_sparse_multitoken_autotune_profiles_and_lse_cap() -> None:
     )
     assert max(lse_buckets) <= 508
 
-    # Runner get_valid_tactics must also reject synthetic buckets exceeding LSE workspace.
+    # Runner get_valid_tactics must also reject synthetic buckets exceeding LSE workspace,
+    # including when workspace_buffer has a non-16B-aligned base pointer.
     small_ws_runner = _make_mock_trtllm_runner(
         native_run=lambda *a: None,
         kv_cache=torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16),
@@ -1015,9 +1093,19 @@ def test_mla_dynamic_sparse_multitoken_autotune_profiles_and_lse_cap() -> None:
         workspace_size=4 * 1024 * 1024,  # 4 MiB -> fits <= 12 batches at padded H=128
     )
     q_small = torch.empty((8, 1, 97, 576), dtype=torch.bfloat16)
+    q_exact = torch.empty((12, 1, 97, 576), dtype=torch.bfloat16)
     q_large = torch.empty((32, 1, 97, 576), dtype=torch.bfloat16)
     assert small_ws_runner.get_valid_tactics([q_small], None) == [-1]
+    assert small_ws_runner.get_valid_tactics([q_exact], None) == [-1]
     assert small_ws_runner.get_valid_tactics([q_large], None) == []
+    # Shifting an exact-fit 4 MiB workspace by +1 byte costs 15B alignment pad -> B=12 no longer fits.
+    misaligned_4m = torch.zeros(4 * 1024 * 1024 + 16, dtype=torch.uint8)[
+        1 : 1 + 4 * 1024 * 1024
+    ]
+    assert misaligned_4m.data_ptr() % 16 != 0
+    small_ws_runner._workspace_buffer = misaligned_4m
+    assert small_ws_runner.get_valid_tactics([q_exact], None) == []
+    assert small_ws_runner.get_valid_tactics([q_small], None) == [-1]
 
 
 def test_trtllm_gen_sparse_rejects_d320_and_mixed_dtypes_preserves_dense_d320() -> None:
@@ -1173,6 +1261,61 @@ def test_mla_uniform_lse_nonflattenable_3d_and_supplied_lse_without_return_lse(
         lse_backing[:, q_len:, :],
         torch.full((batch_size, 1, num_heads), sentinel, dtype=torch.float32),
     )
+
+
+def test_cute_dsl_monolithic_profile_swaps_lse_when_return_lse_false() -> None:
+    """F9 regression: CuTe monolithic profiling swaps caller LSE even when return_lse=False."""
+    from flashinfer.mla._batch_mla._backends.cute_dsl_monolithic_backend import (
+        _BatchMLAPagedAttentionCuteDslMonolithicBackend,
+    )
+
+    ws = torch.zeros(1024, dtype=torch.uint8)
+    backend = _BatchMLAPagedAttentionCuteDslMonolithicBackend(ws)
+    backend._is_planned = False
+    backend.kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    backend.kv_lora_rank = 512
+    backend.qk_rope_head_dim = 64
+    backend.max_seq_len = 128
+    backend.softmax_scale = 1.0
+    backend.output_scale = 1.0
+    backend.out_dtype = torch.bfloat16
+    backend.is_var_seq = False
+    backend.enable_pdl = False
+    backend.lse = torch.empty((8, 128), dtype=torch.float32)  # caller B=2, Q=4
+    backend.return_lse = False
+    backend.return_lse_base = "basee"
+    backend.enable_dcp = False
+    backend.cp_world = 1
+    backend.cp_rank = 0
+    backend._profile_lse = None
+
+    seen_lse_shapes = []
+    backend._functional_run = lambda **kw: seen_lse_shapes.append(
+        (tuple(kw["query"].shape), tuple(kw["lse"].shape), kw["lse"] is backend.lse)
+    )
+
+    # Synthetic profiling bucket B=1, Q=4 must use a matching (4, 128) staging buffer.
+    backend.forward(
+        [
+            torch.randn((1, 4, 128, 576), dtype=torch.bfloat16),
+            torch.zeros((1, 4), dtype=torch.int32),
+            torch.full((1,), 128, dtype=torch.int32),
+            torch.empty((1, 4, 128, 512), dtype=torch.bfloat16),
+        ]
+    )
+    # Matching caller batch B=2, Q=4 retains caller's lse buffer directly.
+    backend.forward(
+        [
+            torch.randn((2, 4, 128, 576), dtype=torch.bfloat16),
+            torch.zeros((2, 4), dtype=torch.int32),
+            torch.full((2,), 128, dtype=torch.int32),
+            torch.empty((2, 4, 128, 512), dtype=torch.bfloat16),
+        ]
+    )
+    assert seen_lse_shapes == [
+        ((1, 4, 128, 576), (4, 128), False),
+        ((2, 4, 128, 576), (8, 128), True),
+    ]
 
 
 def test_sm120_dsv4_functional_api_accepts_runtime_heads_for_fp8_only(

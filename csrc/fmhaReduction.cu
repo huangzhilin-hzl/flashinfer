@@ -86,14 +86,12 @@ __device__ __forceinline__ int64_t scaleByteOffset(int32_t group, int32_t headIn
 // sumVal onto max(kvMaxE, sinkE) ensures exp2f always receives a non-positive argument and never
 // overflows FP32 for large finite sinks.
 template <int32_t NumElts, bool IsE4m3Bmm>
-__host__ __device__ __forceinline__ float mergeAttentionSink(float kvMaxUnscaled,
-                                                             float softmaxScaleLog2,
-                                                             float softmaxScale, float sinkE,
-                                                             float& sumVal,
-                                                             float (&outputVals)[NumElts]) {
+__device__ __forceinline__ float mergeAttentionSink(float kvMaxUnscaled, float softmaxScaleLog2,
+                                                    float softmaxScale, float sinkE, float& sumVal,
+                                                    float (&outputVals)[NumElts]) {
   float constexpr sinkQuantScale = IsE4m3Bmm ? 448.f : 1.f;
-  if (isnan(sinkE) || isnan(sumVal)) {
-    sumVal = isnan(sumVal) ? sumVal : sinkE;
+  if (isnan(sinkE) || isnan(sumVal) || (sumVal > 0.f && isnan(kvMaxUnscaled))) {
+    sumVal = isnan(sumVal) ? sumVal : (isnan(sinkE) ? sinkE : kvMaxUnscaled);
     return sumVal;
   }
   bool const hasKv = sumVal > 0.f;
