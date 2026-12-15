@@ -1220,13 +1220,16 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
 
         if self._writes_lse():
             lse_shape = (num_tokens, num_qo_heads)
-            # Reuse caller's lse when its shape matches the current real input;
-            # substitute fresh storage only for valid caller buffers on
-            # synthetic uniform profiling buckets (or when no caller lse was
-            # provided), never masking invalid dtype/device/overlap/shape.
+            is_profiling = do_preparation or is_in_profile_measurement(self)
+            # Reuse caller's lse on all real calls (requiring exact shape);
+            # substitute fresh storage only during autotuner preparation or
+            # active profiling of this runner when no caller lse was provided
+            # or caller lse is a valid uniform-layout buffer, never masking
+            # invalid dtype/device/overlap/shape or discarding caller LSE on
+            # real (including nested) calls.
             if self.lse is None:
                 lse = torch.empty(lse_shape, dtype=torch.float32, device=query.device)
-            else:
+            elif is_profiling:
                 q_len = query.size(1) if cum_seq_lens_q is None else 0
                 lse_valid_for_profile = (
                     cum_seq_lens_q is None
@@ -1242,16 +1245,13 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                     and not any(s < 0 for s in self.lse.stride())
                     and not _has_overlapping_strides(self.lse)
                 )
-                if lse_valid_for_profile and (
-                    self.lse.size(0) != num_tokens
-                    or do_preparation
-                    or is_in_profile_measurement()
-                ):
-                    lse = torch.empty(
-                        lse_shape, dtype=torch.float32, device=query.device
-                    )
-                else:
-                    lse = self.lse
+                lse = (
+                    torch.empty(lse_shape, dtype=torch.float32, device=query.device)
+                    if lse_valid_for_profile
+                    else self.lse
+                )
+            else:
+                lse = self.lse
         else:
             lse = None
 
@@ -1488,43 +1488,58 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         self._planned_tuning_key = cache_key
         self._planned_run_options = dict(run_options)
 
-    def get_valid_tactics(self, inputs, profile) -> List[int]:
+    def _supports_batch_workspace(self, inputs, batch_size: int) -> bool:
         if self._is_planned:
             out = _prepare_trtllm_gen_mla_output(
                 inputs[2],
                 (self._total_q, self._num_heads, self._kv_lora_rank),
                 self.device,
             )
-            if not out.is_contiguous():
-                return []
-            return [-1]
+            return bool(out.is_contiguous())
         query = inputs[0]
-        if query.ndim == 4:
-            padded_heads = _trtllm_gen_sparse_mla_padded_heads(
-                query.size(2), self._sparse_mla_top_k
-            )
-            usable_workspace_bytes = _trtllm_gen_usable_workspace_bytes(
-                self._workspace_buffer
-            )
-            out_dtype = inputs[3].dtype if len(inputs) >= 4 else torch.bfloat16
-            required_workspace_bytes = _trtllm_gen_mla_required_workspace_bytes(
-                batch_size=query.size(0),
-                q_len=query.size(1),
-                padded_heads=padded_heads,
-                kv_lora_rank=self._kv_lora_rank,
-                qk_rope_head_dim=self._qk_rope_head_dim,
-                page_size=self._page_size,
-                max_seq_len=self._max_seq_len,
-                sparse_mla_top_k=self._sparse_mla_top_k,
-                sm_count=self._sm_count,
-                lse_requested=self._writes_lse(),
-                q_dtype=query.dtype,
-                kv_dtype=self.kv_cache.dtype,
-                out_dtype=out_dtype,
-            )
-            if required_workspace_bytes > usable_workspace_bytes:
-                return []
-        return [-1]
+        if query.ndim != 4:
+            return True
+        padded_heads = _trtllm_gen_sparse_mla_padded_heads(
+            query.size(2), self._sparse_mla_top_k
+        )
+        usable_workspace_bytes = _trtllm_gen_usable_workspace_bytes(
+            self._workspace_buffer
+        )
+        out_dtype = inputs[3].dtype if len(inputs) >= 4 else torch.bfloat16
+        required_workspace_bytes = _trtllm_gen_mla_required_workspace_bytes(
+            batch_size=batch_size,
+            q_len=query.size(1),
+            padded_heads=padded_heads,
+            kv_lora_rank=self._kv_lora_rank,
+            qk_rope_head_dim=self._qk_rope_head_dim,
+            page_size=self._page_size,
+            max_seq_len=self._max_seq_len,
+            sparse_mla_top_k=self._sparse_mla_top_k,
+            sm_count=self._sm_count,
+            lse_requested=self._writes_lse(),
+            q_dtype=query.dtype,
+            kv_dtype=self.kv_cache.dtype,
+            out_dtype=out_dtype,
+        )
+        return required_workspace_bytes <= usable_workspace_bytes
+
+    def get_valid_tactics(self, inputs, profile) -> List[int]:
+        batch_size = 0 if self._is_planned else int(inputs[0].size(0))
+        return [-1] if self._supports_batch_workspace(inputs, batch_size) else []
+
+    def validate_tactic(self, inputs, tactic) -> bool:
+        if tactic != -1:
+            return False
+        batch_size = 0 if self._is_planned else int(inputs[0].size(0))
+        return self._supports_batch_workspace(inputs, batch_size)
+
+    def validate_tactic_for_profile(self, inputs, tactic, profile) -> bool:
+        if tactic != -1:
+            return False
+        if self._is_planned:
+            return self._supports_batch_workspace(inputs, 0)
+        batch_size = int(profile.get_opt_shapes()[0][0])
+        return self._supports_batch_workspace(inputs, batch_size)
 
     def get_cache_key_extras(self, inputs):
         if self._is_planned:

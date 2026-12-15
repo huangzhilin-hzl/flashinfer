@@ -1266,6 +1266,7 @@ def test_mla_uniform_lse_nonflattenable_3d_and_supplied_lse_without_return_lse(
 
 def test_cute_dsl_monolithic_profile_swaps_lse_when_return_lse_false() -> None:
     """F9 regression: CuTe monolithic profiling swaps caller LSE even when return_lse=False."""
+    from flashinfer.autotuner.autotuner import _profile_measurement_scope
     from flashinfer.mla._batch_mla._backends.cute_dsl_monolithic_backend import (
         _BatchMLAPagedAttentionCuteDslMonolithicBackend,
     )
@@ -1295,15 +1296,19 @@ def test_cute_dsl_monolithic_profile_swaps_lse_when_return_lse_false() -> None:
         (tuple(kw["query"].shape), tuple(kw["lse"].shape), kw["lse"] is backend.lse)
     )
 
-    # Synthetic profiling bucket B=1, Q=4 must use a matching (4, 128) staging buffer.
-    backend.forward(
-        [
-            torch.randn((1, 4, 128, 576), dtype=torch.bfloat16),
-            torch.zeros((1, 4), dtype=torch.int32),
-            torch.full((1,), 128, dtype=torch.int32),
-            torch.empty((1, 4, 128, 512), dtype=torch.bfloat16),
-        ]
-    )
+    bucket_b1 = [
+        torch.randn((1, 4, 128, 576), dtype=torch.bfloat16),
+        torch.zeros((1, 4), dtype=torch.int32),
+        torch.full((1,), 128, dtype=torch.int32),
+        torch.empty((1, 4, 128, 512), dtype=torch.bfloat16),
+    ]
+    # Synthetic profiling bucket B=1, Q=4 under active profiling of this runner
+    # (and under do_preparation=True) uses a matching (4, 128) staging buffer.
+    with _profile_measurement_scope(backend):
+        backend.forward(bucket_b1)
+    backend.forward(bucket_b1, do_preparation=True)
+    # Direct call outside profiling with mismatched B=1, Q=4 never silently swaps.
+    backend.forward(bucket_b1)
     # Matching caller batch B=2, Q=4 retains caller's lse buffer directly.
     backend.forward(
         [
@@ -1315,6 +1320,8 @@ def test_cute_dsl_monolithic_profile_swaps_lse_when_return_lse_false() -> None:
     )
     assert seen_lse_shapes == [
         ((1, 4, 128, 576), (4, 128), False),
+        ((1, 4, 128, 576), (4, 128), False),
+        ((1, 4, 128, 576), (8, 128), True),
         ((2, 4, 128, 576), (8, 128), True),
     ]
 
@@ -2453,15 +2460,619 @@ def test_direct_runners_never_mask_invalid_lse_or_overlapping_out() -> None:
         backend.forward([q_cute, bt_cute, sl, out_cute])
         assert seen_lse[-1] is bad_cute_lse
 
-    # When lse=None and return_lse=True: real execution passes None (no shared _profile_lse alias),
-    # while profiling (do_preparation or _profile_measurement_scope) reuses _profile_lse.
+    # When lse=None and return_lse=True: real execution (including inside an
+    # unrelated measurement scope) passes None (no shared _profile_lse alias),
+    # while profiling this runner (do_preparation or _profile_measurement_scope(backend))
+    # reuses _profile_lse.
     backend.lse = None
     backend.return_lse = True
     backend.forward([q_cute, bt_cute, sl, out_cute])
     assert seen_lse[-1] is None
+    with _profile_measurement_scope():
+        backend.forward([q_cute, bt_cute, sl, out_cute])
+    assert seen_lse[-1] is None
     backend.forward([q_cute, bt_cute, sl, out_cute], do_preparation=True)
     assert seen_lse[-1] is backend._profile_lse
     assert tuple(backend._profile_lse.shape) == (8, 128)
-    with _profile_measurement_scope():
+    with _profile_measurement_scope(backend):
         backend.forward([q_cute, bt_cute, sl, out_cute])
     assert seen_lse[-1] is backend._profile_lse
+
+
+def test_trtllm_gen_autotune_v2_skips_infeasible_workspace_buckets(
+    monkeypatch,
+) -> None:
+    """P1-B: End-to-end autotune_v2 must never prepare or profile infeasible split-KV buckets."""
+    from flashinfer.autotune_cache import autotune_v2
+    from flashinfer.autotuner import AutoTuner
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+    import flashinfer.mla._core as mla_core
+
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    profiled_batches: list[int] = []
+
+    def fake_profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+        profiled_batches.append(int(inputs[0].size(0)))
+        runner(inputs, tactic=tactic, **kwargs)
+        return 1.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
+
+    def _run_v2_case(
+        *, ws_mib: int, use_lse: bool, cap_max_batch: int | None = None
+    ) -> tuple[list[int], list[int], torch.Tensor | None]:
+        AutoTuner._instance = None
+        profiled_batches.clear()
+        ws_bytes = ws_mib * 1024 * 1024
+        usable_bytes = trtllm_mod._trtllm_gen_usable_workspace_bytes(
+            torch.empty(ws_bytes, dtype=torch.uint8)
+        )
+        launched_batches: list[int] = []
+
+        def fake_native_run(*args):
+            b = int(args[16])
+            lse_arg = args[28]
+            req = trtllm_mod._trtllm_gen_mla_required_workspace_bytes(
+                batch_size=b,
+                q_len=1,
+                padded_heads=128,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                page_size=32,
+                max_seq_len=2048,
+                sparse_mla_top_k=2048,
+                sm_count=148,
+                lse_requested=use_lse,
+                q_dtype=torch.bfloat16,
+                kv_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+            if req > usable_bytes:
+                raise RuntimeError(
+                    f"Workspace too small for B={b}: required {req} > {usable_bytes}"
+                )
+            launched_batches.append(b)
+            if lse_arg is not None:
+                lse_arg.fill_(float(b))
+
+        class _FakeMod:
+            trtllm_paged_attention_decode = staticmethod(fake_native_run)
+
+        monkeypatch.setattr(trtllm_mod, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+        if cap_max_batch is not None:
+            monkeypatch.setattr(mla_core, "_TRTLLM_GEN_MLA_MAX_BATCH", cap_max_batch)
+
+        q = torch.randn((1, 1, 97, 576), dtype=torch.bfloat16)
+        kv = torch.zeros((64, 1, 32, 576), dtype=torch.bfloat16)
+        bt = torch.zeros((1, 1, 2048), dtype=torch.int32)
+        sl = torch.full((1,), 2048, dtype=torch.int32)
+        ws = torch.zeros(ws_bytes, dtype=torch.uint8)
+        caller_lse = (
+            torch.full((1, 97), -123.0, dtype=torch.float32) if use_lse else None
+        )
+        try:
+            with autotune_v2(persistent_cache=False):
+                mla_core._mla_with_kv_cache_impl(
+                    query=q,
+                    kv_cache=kv,
+                    workspace_buffer=ws,
+                    qk_nope_head_dim=128,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    block_tables=bt,
+                    seq_lens=sl,
+                    max_seq_len=2048,
+                    sparse_mla_top_k=2048,
+                    lse=caller_lse,
+                    return_lse=use_lse,
+                    backend="trtllm-gen",
+                )
+        finally:
+            AutoTuner._instance = None
+        return list(profiled_batches), launched_batches, caller_lse
+
+    # Config 1: 15 MiB + LSE — natural buckets (1, 2, 4, 8, 16, 32, 56).
+    # B=32 requires ~17.9 MiB and must be skipped; B=56 disables split-KV and passes.
+    prof_15m, launched_15m, lse_15m = _run_v2_case(ws_mib=15, use_lse=True)
+    assert prof_15m == [1, 2, 4, 8, 16, 56]
+    assert 32 not in launched_15m
+    assert 56 in launched_15m
+    assert lse_15m is not None
+    assert torch.equal(lse_15m, torch.ones((1, 97), dtype=torch.float32))
+
+    # Config 2: 4 MiB without LSE — B=4, 8, 16, 32 overflow split-KV scratch and
+    # must be skipped while B=1, 2 and B=64, 128 (split-KV disabled) pass cleanly.
+    prof_4m, launched_4m, _ = _run_v2_case(ws_mib=4, use_lse=False, cap_max_batch=128)
+    assert prof_4m == [1, 2, 64, 128]
+    for bad_b in (4, 8, 16, 32):
+        assert bad_b not in launched_4m
+    assert 64 in launched_4m
+    assert 128 in launched_4m
+
+
+def test_lse_profile_substitution_scoped_to_active_runner(monkeypatch) -> None:
+    """P2-A: Direct mismatched LSE must fail outside profiling, and nested public
+    MLA calls inside another tactic's measurement scope must write caller LSE."""
+    from flashinfer.autotuner.autotuner import _profile_measurement_scope
+    from flashinfer.mla._batch_mla._backends.cute_dsl_monolithic_backend import (
+        _BatchMLAPagedAttentionCuteDslMonolithicBackend,
+    )
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+    import flashinfer.mla._core as mla_core
+
+    ws = torch.zeros(16 * 1024 * 1024, dtype=torch.uint8)
+    kv = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    sl = torch.full((2,), 128, dtype=torch.int32)
+
+    # 1. Direct uniform runner calls with B=2, Q=4 and mismatched FP32 LSE [4, H]
+    # outside profiling must NOT silently substitute scratch storage.
+    for heads in (96, 97):
+        q = torch.randn((2, 4, heads, 576), dtype=torch.bfloat16)
+        bt = torch.zeros((2, 4, 128), dtype=torch.int32)
+        out = torch.empty((2, 4, heads, 512), dtype=torch.bfloat16)
+        wrong_lse = torch.full((4, heads), -77.0, dtype=torch.float32)
+        seen_trt_lse: list[torch.Tensor | None] = []
+        runner_trt = _make_mock_trtllm_runner(
+            native_run=lambda *args: seen_trt_lse.append(args[28]),
+            kv_cache=kv,
+            return_lse=True,
+            lse=wrong_lse,
+        )
+        with pytest.raises(ValueError, match="Invalid shape of lse"):
+            runner_trt.forward([q, bt, sl, out])
+        assert seen_trt_lse == []
+
+        # Under active profiling of this exact runner (or do_preparation=True),
+        # valid uniform-layout caller LSE for another batch bucket is substituted
+        # without mutating caller storage.
+        with _profile_measurement_scope(runner_trt):
+            runner_trt.forward([q, bt, sl, out])
+        assert len(seen_trt_lse) == 1
+        assert seen_trt_lse[0] is not None
+        assert seen_trt_lse[0].shape[0] == 8
+        assert torch.equal(
+            wrong_lse, torch.full((4, heads), -77.0, dtype=torch.float32)
+        )
+
+    # Direct CuTe monolithic runner outside profiling passes mismatched [4, 128]
+    # caller LSE through unmodified (no silent _profile_lse substitution).
+    cute = _BatchMLAPagedAttentionCuteDslMonolithicBackend(ws)
+    cute._is_planned = False
+    cute.kv_cache = kv
+    cute.kv_lora_rank = 512
+    cute.qk_rope_head_dim = 64
+    cute.max_seq_len = 128
+    cute.softmax_scale = 1.0
+    cute.output_scale = 1.0
+    cute.out_dtype = torch.bfloat16
+    cute.is_var_seq = False
+    cute.enable_pdl = False
+    cute.return_lse = True
+    cute.return_lse_base = "basee"
+    cute.enable_dcp = False
+    cute.cp_world = 1
+    cute.cp_rank = 0
+    cute._profile_lse = None
+    seen_cute_lse: list[object] = []
+    cute._functional_run = lambda **kw: seen_cute_lse.append(kw["lse"])
+
+    q_cute = torch.randn((2, 4, 128, 576), dtype=torch.bfloat16)
+    bt_cute = torch.zeros((2, 4), dtype=torch.int32)
+    out_cute = torch.empty((2, 4, 128, 512), dtype=torch.bfloat16)
+    wrong_cute_lse = torch.full((4, 128), -55.0, dtype=torch.float32)
+    cute.lse = wrong_cute_lse
+    cute.forward([q_cute, bt_cute, sl, out_cute])
+    assert seen_cute_lse[-1] is wrong_cute_lse
+
+    # Inside an unrelated measurement scope (another runner), CuTe also passes
+    # caller LSE directly; only its own measurement scope substitutes _profile_lse.
+    other_runner = object()
+    with _profile_measurement_scope(other_runner):
+        cute.forward([q_cute, bt_cute, sl, out_cute])
+    assert seen_cute_lse[-1] is wrong_cute_lse
+    with _profile_measurement_scope(cute):
+        cute.forward([q_cute, bt_cute, sl, out_cute])
+    assert seen_cute_lse[-1] is cute._profile_lse
+    assert tuple(cute._profile_lse.shape) == (8, 128)
+
+    # 2. Public MLA call nested inside another tactic's measurement scope (both
+    # bare scope and another runner's scope) must write caller LSE for H=96 and H=97.
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+
+    def fake_native_write_lse(*args):
+        lse_arg = args[28]
+        assert lse_arg is not None
+        lse_arg.fill_(42.5)
+
+    class _FakeMod:
+        trtllm_paged_attention_decode = staticmethod(fake_native_write_lse)
+
+    monkeypatch.setattr(trtllm_mod, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+
+    for scope_runner in (None, other_runner):
+        for heads in (96, 97):
+            caller_lse = torch.full((2, heads), -999.0, dtype=torch.float32)
+            with _profile_measurement_scope(scope_runner):
+                _, lse_ret = mla_core._mla_with_kv_cache_impl(
+                    query=torch.randn((2, 1, heads, 576), dtype=torch.bfloat16),
+                    kv_cache=kv,
+                    workspace_buffer=ws,
+                    qk_nope_head_dim=128,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    block_tables=torch.zeros((2, 1, 128), dtype=torch.int32),
+                    seq_lens=sl,
+                    max_seq_len=128,
+                    sparse_mla_top_k=128,
+                    lse=caller_lse,
+                    return_lse=True,
+                    backend="trtllm-gen",
+                )
+            assert lse_ret is caller_lse
+            assert torch.equal(
+                caller_lse, torch.full((2, heads), 42.5, dtype=torch.float32)
+            )
+
+            # Non-flattenable 3D caller LSE nested inside another scope also copies back cleanly.
+            backing = torch.full((2, 3, heads), -888.0, dtype=torch.float32)
+            caller_lse_3d = backing[:, :2, :]
+            with _profile_measurement_scope(scope_runner):
+                _, lse_ret_3d = mla_core._mla_with_kv_cache_impl(
+                    query=torch.randn((2, 2, heads, 576), dtype=torch.bfloat16),
+                    kv_cache=kv,
+                    workspace_buffer=ws,
+                    qk_nope_head_dim=128,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    block_tables=torch.zeros((2, 2, 128), dtype=torch.int32),
+                    seq_lens=sl,
+                    max_seq_len=128,
+                    sparse_mla_top_k=128,
+                    lse=caller_lse_3d,
+                    return_lse=True,
+                    backend="trtllm-gen",
+                )
+            assert lse_ret_3d is caller_lse_3d
+            assert torch.equal(
+                caller_lse_3d, torch.full((2, 2, heads), 42.5, dtype=torch.float32)
+            )
+            assert torch.equal(
+                backing[:, 2:, :],
+                torch.full((2, 1, heads), -888.0, dtype=torch.float32),
+            )
+
+    # 3. Nested public TRTLLM-GEN call inside BOTH autotune_v2() and another
+    # runner's measurement scope profiles with scratch and writes caller LSE on
+    # the real launch.
+    from flashinfer.autotune_cache import autotune_v2
+    from flashinfer.autotuner import AutoTuner
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mla_core, "_TRTLLM_GEN_MLA_MAX_BATCH", 4)
+    monkeypatch.setattr(
+        AutoTuner,
+        "_profile_single_kernel",
+        lambda self, runner, inputs, tactic, cfg, **kw: (
+            runner(inputs, tactic=tactic, **kw),
+            1.0,
+        )[1],
+    )
+    try:
+        for heads in (96, 97):
+            AutoTuner._instance = None
+            caller_lse = torch.full((2, heads), -777.0, dtype=torch.float32)
+            with (
+                autotune_v2(persistent_cache=False),
+                _profile_measurement_scope(other_runner),
+            ):
+                _, lse_ret = mla_core._mla_with_kv_cache_impl(
+                    query=torch.randn((2, 1, heads, 576), dtype=torch.bfloat16),
+                    kv_cache=kv,
+                    workspace_buffer=ws,
+                    qk_nope_head_dim=128,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    block_tables=torch.zeros((2, 1, 128), dtype=torch.int32),
+                    seq_lens=sl,
+                    max_seq_len=128,
+                    sparse_mla_top_k=128,
+                    lse=caller_lse,
+                    return_lse=True,
+                    backend="trtllm-gen",
+                )
+            assert lse_ret is caller_lse
+            assert torch.equal(
+                caller_lse, torch.full((2, heads), 42.5, dtype=torch.float32)
+            )
+    finally:
+        AutoTuner._instance = None
+
+
+def test_trtllm_gen_workspace_cache_revalidation_and_stage_two_incumbent(
+    monkeypatch,
+) -> None:
+    """P1-B: Cached TRTLLM-GEN winners fail revalidation on smaller workspaces
+    and stage-2 incumbent never prepares or races an infeasible runners[0]."""
+    from flashinfer.autotune_cache import autotune_v2
+    from flashinfer.autotuner import (
+        AutoTuner,
+        DynamicTensorSpec,
+        TunableRunner,
+        TuningConfig,
+    )
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+    import flashinfer.mla._core as mla_core
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    class _FakeMod:
+        trtllm_paged_attention_decode = staticmethod(lambda *args: None)
+
+    monkeypatch.setattr(trtllm_mod, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+
+    class _FakeCuteRunner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            return [-1]
+
+        def get_cache_key_extras(self, inputs):
+            return ("fake_cute",)
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            return inputs[3]
+
+    class _FakeCakeRunner(TunableRunner):
+        def _serves_bucket(self, inputs, b, profile):
+            return True
+
+        def get_valid_tactics(self, inputs, profile):
+            return [("cake_tactic",)]
+
+        def forward(self, inputs, tactic=-1, **kwargs):
+            return inputs[3]
+
+    def fake_profile(self, runner, inputs, tactic, cfg, **kw):
+        runner(inputs, tactic=tactic, **kw)
+        if isinstance(runner, trtllm_mod._BatchMLAPagedAttentionTrtllmGenBackend):
+            return 1.0
+        return 2.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
+
+    kv = torch.zeros((64, 1, 32, 576), dtype=torch.bfloat16)
+
+    def make_trt(ws_mib: int, *, fail_b32: bool = False):
+        runner = trtllm_mod._BatchMLAPagedAttentionTrtllmGenBackend.from_functional(
+            kv_cache=kv,
+            workspace_buffer=torch.zeros(ws_mib * 1024 * 1024, dtype=torch.uint8),
+            sm_count=148,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            max_seq_len=2048,
+            sparse_mla_top_k=2048,
+            bmm1_scale=1.0,
+            bmm2_scale=1.0,
+            sinks=None,
+            skip_softmax_threshold_scale_factor=None,
+            enable_pdl=False,
+            is_var_seq=True,
+            uses_shared_paged_kv_idx=True,
+            return_lse=True,
+            lse=torch.zeros((32, 97), dtype=torch.float32),
+            return_lse_base="basee",
+            use_fp16_softmax=False,
+        )
+        if fail_b32:
+
+            def guard_b32(*args):
+                if int(args[16]) == 32:
+                    raise RuntimeError("TRTLLM workspace overflow at B=32")
+
+            runner._native_run = guard_b32
+        return runner
+
+    cfg = TuningConfig(
+        dynamic_tensor_specs=(
+            DynamicTensorSpec(
+                (0, 1, 2, 3),
+                (0, 0, 0, 0),
+                (1, 32),
+                lambda x: 32 if x > 1 else 1,
+            ),
+        )
+    )
+    inputs32 = [
+        torch.randn((32, 1, 97, 576), dtype=torch.bfloat16),
+        torch.zeros((32, 1, 2048), dtype=torch.int32),
+        torch.full((32,), 2048, dtype=torch.int32),
+        torch.empty((32, 1, 97, 512), dtype=torch.bfloat16),
+    ]
+
+    try:
+        # 1. Tune with 128 MiB -> TRTLLM-GEN wins B=32.
+        AutoTuner._instance = None
+        tuner = AutoTuner.get()
+        with autotune_v2(persistent_cache=False):
+            r1, t1 = tuner.choose_one(
+                "test::mla_ws_reval", [make_trt(128), _FakeCuteRunner()], cfg, inputs32
+            )
+        assert isinstance(r1, trtllm_mod._BatchMLAPagedAttentionTrtllmGenBackend)
+        assert t1 == -1
+
+        # 2. Direct cache lookup with 15 MiB at B=32 must reject the stale 128 MiB entry.
+        trt15 = make_trt(15, fail_b32=True)
+        hit, _, _, _ = tuner.search_cache(
+            "test::mla_ws_reval",
+            [trt15, _FakeCuteRunner()],
+            tuner._get_input_sizes(inputs32),
+            cfg,
+            inputs=inputs32,
+        )
+        assert not hit
+
+        # 3. Retuning with 15 MiB under autotune_v2 revalidates B=32 as a miss,
+        # skips infeasible TRTLLM-GEN, and selects the feasible second runner.
+        with autotune_v2(persistent_cache=False):
+            r2, t2 = tuner.choose_one(
+                "test::mla_ws_reval", [trt15, _FakeCuteRunner()], cfg, inputs32
+            )
+        assert isinstance(r2, _FakeCuteRunner) and t2 == -1
+
+        # 4. Stage-2 incumbent wrapping [infeasible TRTLLM-GEN, feasible Cute]
+        # must not prepare or race -1 on B=32 where TRTLLM-GEN is infeasible.
+        AutoTuner._instance = None
+        tuner = AutoTuner.get()
+        trt15_s2 = make_trt(15, fail_b32=True)
+        cute_s2 = _FakeCuteRunner()
+        with autotune_v2(persistent_cache=False):
+            r_s1, _ = tuner.choose_one(
+                mla_core._MLA_DECODE_OP, [trt15_s2, cute_s2], cfg, inputs32
+            )
+        assert r_s1 is cute_s2
+        cake = _FakeCakeRunner()
+        incumbent = mla_core._MlaStageOneWinnerRunner(
+            [trt15_s2, cute_s2], cfg, inputs32, cake
+        )
+        with autotune_v2(persistent_cache=False):
+            r_s2, t_s2 = tuner.choose_one(
+                mla_core._MLA_CAKE_MARGIN_OP, [incumbent, cake], cfg, inputs32
+            )
+        assert r_s2 is incumbent and t_s2 == ("_FakeCuteRunner", -1)
+    finally:
+        AutoTuner._instance = None
+
+
+def test_has_overlapping_strides_exact_2d_gcd(monkeypatch) -> None:
+    """P2-B: Exact 2D GCD + coalescing/peeling overlap test accepts disjoint
+    interleaved 2D/3D views and rejects all true overlaps."""
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+    import flashinfer.mla._core as mla_core
+    import flashinfer.mla._utils as mla_utils
+
+    # Disjoint interleaved 2D view: row 0 hits even offsets 0..190, row 1 hits odd offsets 3..193.
+    interleaved_disjoint = torch.empty(194, dtype=torch.float32).as_strided(
+        (2, 96), (3, 2)
+    )
+    assert not mla_utils._has_overlapping_strides(interleaved_disjoint)
+    # Adding a 3rd row causes (0, 3) and (2, 0) to collide at offset 6.
+    assert mla_utils._has_overlapping_strides(
+        torch.empty(200, dtype=torch.float32).as_strided((3, 96), (3, 2))
+    )
+    # Disjoint 3D MLA LSE views via prefix/suffix peeling and contiguous coalescing.
+    assert not mla_utils._has_overlapping_strides(
+        torch.empty(10 * 96, dtype=torch.float32).as_strided((2, 4, 96), (288, 192, 1))
+    )
+    assert mla_utils._has_overlapping_strides(
+        torch.empty(16 * 96, dtype=torch.float32).as_strided((3, 4, 96), (288, 192, 1))
+    )
+    assert not mla_utils._has_overlapping_strides(
+        torch.empty(194, dtype=torch.float32).as_strided((2, 2, 48), (3, 96, 2))
+    )
+    assert not mla_utils._has_overlapping_strides(
+        torch.empty(388, dtype=torch.float32).as_strided((2, 2, 96), (3, 194, 2))
+    )
+    assert mla_utils._has_overlapping_strides(
+        torch.empty(388, dtype=torch.float32).as_strided((2, 2, 96), (3, 193, 2))
+    )
+    # Boundary around coprime and non-coprime strides.
+    assert not mla_utils._has_overlapping_strides(
+        torch.empty(16, dtype=torch.float32).as_strided((3, 3), (3, 2))
+    )
+    assert mla_utils._has_overlapping_strides(
+        torch.empty(16, dtype=torch.float32).as_strided((3, 4), (3, 2))
+    )
+    assert not mla_utils._has_overlapping_strides(
+        torch.empty(32, dtype=torch.float32).as_strided((4, 3), (6, 4))
+    )
+    assert mla_utils._has_overlapping_strides(
+        torch.empty(32, dtype=torch.float32).as_strided((4, 4), (6, 4))
+    )
+    # Classic overlapping 2D layouts stay rejected.
+    assert mla_utils._has_overlapping_strides(
+        torch.empty(99, dtype=torch.float32).unfold(0, 96, 1)
+    )
+    assert mla_utils._has_overlapping_strides(
+        torch.empty((1, 96), dtype=torch.float32).expand(2, 96)
+    )
+    assert mla_utils._has_overlapping_strides(
+        torch.empty(32, dtype=torch.float32).as_strided((2, 2), (5, 5))
+    )
+
+    # Exhaustive brute-force check over all 2D shapes 1..6 x 1..6 and strides 0..8,
+    # including singleton-padded 3D views (1, n0, n1).
+    storage = torch.empty(128, dtype=torch.float32)
+    for n0 in range(1, 7):
+        for n1 in range(1, 7):
+            for s0 in range(0, 9):
+                for s1 in range(0, 9):
+                    offsets = {i * s0 + j * s1 for i in range(n0) for j in range(n1)}
+                    expected_overlap = len(offsets) < n0 * n1
+                    view_2d = storage.as_strided((n0, n1), (s0, s1))
+                    assert (
+                        mla_utils._has_overlapping_strides(view_2d) is expected_overlap
+                    ), f"2D mismatch for shape={(n0, n1)} stride={(s0, s1)}"
+                    view_3d = storage.as_strided((1, n0, n1), (0, s0, s1))
+                    assert (
+                        mla_utils._has_overlapping_strides(view_3d) is expected_overlap
+                    ), (
+                        f"3D singleton mismatch for shape={(1, n0, n1)} stride={(0, s0, s1)}"
+                    )
+
+    # Exhaustive 3D soundness check (zero false negatives) over 1..3 x 1..3 x 1..3, strides 0..6.
+    for n0 in range(1, 4):
+        for n1 in range(1, 4):
+            for n2 in range(1, 4):
+                for s0 in range(0, 7):
+                    for s1 in range(0, 7):
+                        for s2 in range(0, 7):
+                            offsets = {
+                                i * s0 + j * s1 + k * s2
+                                for i in range(n0)
+                                for j in range(n1)
+                                for k in range(n2)
+                            }
+                            if len(offsets) < n0 * n1 * n2:
+                                view = storage.as_strided((n0, n1, n2), (s0, s1, s2))
+                                assert mla_utils._has_overlapping_strides(view), (
+                                    f"3D false negative for shape={(n0, n1, n2)} stride={(s0, s1, s2)}"
+                                )
+
+    # End-to-end public MLA dispatch accepts disjoint interleaved LSE [2, 96] stride (3, 2).
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+    captured_lse: list[torch.Tensor | None] = []
+
+    def fake_native_run(*args):
+        captured_lse.append(args[28])
+        if args[28] is not None:
+            args[28].fill_(7.0)
+
+    class _FakeMod:
+        trtllm_paged_attention_decode = staticmethod(fake_native_run)
+
+    monkeypatch.setattr(trtllm_mod, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+    interleaved_disjoint.zero_()
+    _, lse_ret = mla_core._mla_with_kv_cache_impl(
+        query=torch.randn((2, 1, 96, 576), dtype=torch.bfloat16),
+        kv_cache=torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16),
+        workspace_buffer=torch.zeros(16 * 1024 * 1024, dtype=torch.uint8),
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=torch.zeros((2, 1, 128), dtype=torch.int32),
+        seq_lens=torch.full((2,), 128, dtype=torch.int32),
+        max_seq_len=128,
+        sparse_mla_top_k=128,
+        lse=interleaved_disjoint,
+        return_lse=True,
+        backend="trtllm-gen",
+    )
+    assert lse_ret is interleaved_disjoint
+    assert captured_lse == [interleaved_disjoint]
+    assert torch.equal(
+        interleaved_disjoint, torch.full((2, 96), 7.0, dtype=torch.float32)
+    )

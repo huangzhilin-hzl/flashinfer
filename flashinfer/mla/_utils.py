@@ -1,6 +1,7 @@
 """Shared internal MLA utilities without backend dependencies."""
 
 from dataclasses import dataclass
+import math
 from typing import List, Optional, Tuple, Union
 
 import torch
@@ -108,13 +109,52 @@ def _has_overlapping_strides(tensor: torch.Tensor) -> bool:
         if stride <= 0:
             return True
         active.append((stride, size))
-    active.sort()
-    max_offset = 0
-    for stride, size in active:
-        if stride <= max_offset:
-            return True
-        max_offset += (size - 1) * stride
-    return False
+    while True:
+        if len(active) <= 1:
+            return False
+        active.sort()
+        # Equal strides on two active dims always collide at offset `stride`.
+        for i in range(len(active) - 1):
+            if active[i][0] == active[i + 1][0]:
+                return True
+        # Exact coalescing: (s, n) + (s * n, m) <-> (s, n * m).
+        merged = False
+        for i in range(len(active)):
+            si, ni = active[i]
+            target = si * ni
+            for j in range(i + 1, len(active)):
+                if active[j][0] == target:
+                    active[i] = (si, ni * active[j][1])
+                    active.pop(j)
+                    merged = True
+                    break
+            if merged:
+                break
+        if merged:
+            continue
+        # Exact suffix peel: largest stride strictly exceeds max span of rest.
+        rest_span = sum((n - 1) * s for s, n in active[:-1])
+        if active[-1][0] > rest_span:
+            active.pop()
+            continue
+        # Exact prefix peel: smallest dim's span sits strictly below gcd of rest.
+        if len(active) >= 3:
+            s0, n0 = active[0]
+            rest_gcd = math.gcd(*(s for s, _ in active[1:]))
+            if (n0 - 1) * s0 < rest_gcd:
+                active.pop(0)
+                continue
+        break
+    if len(active) == 2:
+        # Exact 2D overlap criterion: delta_i * s0 == delta_j * s1 with
+        # 1 <= delta_i < n0 and 1 <= delta_j < n1 has a solution iff the
+        # minimal positive solution (s1 / gcd, s0 / gcd) fits within (n0, n1).
+        (s0, n0), (s1, n1) = active
+        g = math.gcd(s0, s1)
+        return (s1 // g) < n0 and (s0 // g) < n1
+    # Conservative fallback for irreducible >=3D layouts (suffix peel already
+    # verified active[-1][0] <= rest_span).
+    return True
 
 
 def _normalize_mla_kv_cache(kv_cache: torch.Tensor) -> torch.Tensor:
