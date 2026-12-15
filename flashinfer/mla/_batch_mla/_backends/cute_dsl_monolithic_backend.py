@@ -8,6 +8,8 @@ from typing import Any, ClassVar, List, Literal, Optional
 
 import torch
 
+from flashinfer.autotuner import is_in_profile_measurement
+from ..._utils import _has_overlapping_strides
 from .._planning import _MLAPlanArguments
 from ._capabilities import MLAPlanCapabilities
 from ._cute_dsl_common import (
@@ -498,21 +500,53 @@ class _BatchMLAPagedAttentionCuteDslMonolithicBackend(
         causal_seqlens_kv_global = inputs[4] if self.enable_dcp else None
 
         # LSE is not a tuning input because it does not influence tactic
-        # selection. When a synthetic batch differs from the caller batch,
-        # provide matching temporary storage while retaining the caller's LSE
-        # for the final invocation.
+        # selection. Substitute private scratch only for uniform synthetic
+        # profiling batches with valid caller storage (or during explicit
+        # profiling when no caller LSE was supplied), never for ragged
+        # execution or invalid caller buffers.
         lse = self.lse
         lse_scale = 1.0 if self.return_lse_base == "base2" else math.log(2.0)
-        if self.return_lse or self.lse is not None:
-            expected_numel = query.numel() // query.shape[-1]
-            if lse is None or lse.numel() != expected_numel:
-                expected_shape = (
-                    expected_numel // query.shape[-2],
-                    query.shape[-2],
+        if (
+            cum_seq_lens_q is None
+            and query.ndim == 4
+            and (self.return_lse or self.lse is not None)
+        ):
+            q_len = query.size(1)
+            expected_tokens = query.size(0) * q_len
+            num_heads = query.size(2)
+            is_profiling = do_preparation or is_in_profile_measurement()
+            if lse is None:
+                use_profile_lse = is_profiling
+            else:
+                lse_matches_non_batch_dims = (
+                    lse.ndim == 2
+                    and lse.size(1) == num_heads
+                    and (
+                        (q_len > 0 and lse.size(0) % q_len == 0)
+                        or (q_len == 0 and lse.size(0) == 0)
+                    )
+                ) or (
+                    lse.ndim == 3 and lse.size(1) == q_len and lse.size(2) == num_heads
                 )
+                lse_valid_for_profile = (
+                    lse_matches_non_batch_dims
+                    and lse.dtype == torch.float32
+                    and lse.device == query.device
+                    and lse.is_contiguous()
+                    and not _has_overlapping_strides(lse)
+                )
+                lse_matches_batch = (
+                    lse.ndim == 2 and lse.size(0) == expected_tokens
+                ) or (lse.ndim == 3 and lse.size(0) == query.size(0))
+                use_profile_lse = lse_valid_for_profile and (
+                    not lse_matches_batch or is_profiling
+                )
+            if use_profile_lse:
+                expected_shape = (expected_tokens, num_heads)
                 if (
                     self._profile_lse is None
                     or tuple(self._profile_lse.shape) != expected_shape
+                    or self._profile_lse.device != query.device
                 ):
                     self._profile_lse = torch.empty(
                         expected_shape,

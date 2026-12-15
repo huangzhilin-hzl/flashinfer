@@ -131,6 +131,7 @@ def _make_mock_trtllm_runner(
     *,
     native_run,
     kv_cache: torch.Tensor,
+    max_seq_len: int = 128,
     sparse_mla_top_k: int = 128,
     sm_count: int = 148,
     sinks=None,
@@ -148,7 +149,7 @@ def _make_mock_trtllm_runner(
         kv_lora_rank=512,
         qk_rope_head_dim=64,
         page_size=kv_cache.shape[-2],
-        max_seq_len=128,
+        max_seq_len=max_seq_len,
         bmm1_scale=1.0,
         bmm2_scale=1.0,
         enable_pdl=False,
@@ -1564,3 +1565,903 @@ def test_sm120_policy_dsv41_explicit_fp8_accepts_runtime_heads_and_rejects_ragge
             torch.device("cpu"),
             compute_precision="fp8",
         )
+
+
+# ── Round 2 Hardening Regressions (P1-A/B/C, P2-2/3/4) ──────────────────────
+
+
+@pytest.mark.parametrize("offset_elems", [1, 2, 3])
+def test_trtllm_gen_sparse_misaligned_contiguous_indices_staged_uniform_and_ragged(
+    monkeypatch, offset_elems: int
+) -> None:
+    """P1-A: Contiguous offset-backed sparse indices violate 16B cp.async alignment and must be staged."""
+    import flashinfer.mla._core as mla_core
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+
+    captured_tables: list[torch.Tensor] = []
+
+    def fake_native_run(*args):
+        captured_tables.append(args[7])
+
+    class _FakeMod:
+        trtllm_paged_attention_decode = staticmethod(fake_native_run)
+
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr(trtllm_mod, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    ws = torch.zeros(16 * 1024 * 1024, dtype=torch.uint8)
+    seq_lens = torch.full((2,), 128, dtype=torch.int32)
+
+    backing = torch.arange(512 + offset_elems, dtype=torch.int32)
+    misaligned_uniform = backing[offset_elems:].view(2, 2, 128)
+    assert misaligned_uniform.is_contiguous()
+    assert misaligned_uniform.data_ptr() % 16 == (offset_elems * 4) % 16
+
+    mla_core._mla_with_kv_cache_impl(
+        query=torch.randn((2, 2, 96, 576), dtype=torch.bfloat16),
+        kv_cache=kv_cache,
+        workspace_buffer=ws,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=misaligned_uniform,
+        seq_lens=seq_lens,
+        max_seq_len=128,
+        sparse_mla_top_k=128,
+        backend="trtllm-gen",
+    )
+    assert len(captured_tables) == 1
+    assert captured_tables[0].is_contiguous()
+    assert captured_tables[0].data_ptr() % 16 == 0
+    assert captured_tables[0].data_ptr() != misaligned_uniform.data_ptr()
+    assert torch.equal(captured_tables[0], misaligned_uniform)
+
+    # Ragged path with contiguous misaligned sparse indices.
+    misaligned_ragged = backing[offset_elems:].view(4, 128)
+    assert misaligned_ragged.is_contiguous()
+    assert misaligned_ragged.data_ptr() % 16 == (offset_elems * 4) % 16
+    cum_q = torch.tensor([0, 2, 4], dtype=torch.int32)
+    mla_core._mla_with_kv_cache_impl(
+        query=torch.randn((4, 96, 576), dtype=torch.bfloat16),
+        kv_cache=kv_cache,
+        workspace_buffer=ws,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=misaligned_ragged,
+        seq_lens=seq_lens,
+        max_seq_len=128,
+        sparse_mla_top_k=128,
+        cum_seq_lens_q=cum_q,
+        max_q_len=2,
+        backend="trtllm-gen",
+    )
+    assert len(captured_tables) == 2
+    assert captured_tables[1].is_contiguous()
+    assert captured_tables[1].data_ptr() % 16 == 0
+    assert captured_tables[1].data_ptr() != misaligned_ragged.data_ptr()
+    assert torch.equal(captured_tables[1], misaligned_ragged)
+
+    # Aligned contiguous indices remain zero-copy.
+    aligned_uniform = backing[:512].view(2, 2, 128)
+    assert aligned_uniform.is_contiguous() and aligned_uniform.data_ptr() % 16 == 0
+    mla_core._mla_with_kv_cache_impl(
+        query=torch.randn((2, 2, 96, 576), dtype=torch.bfloat16),
+        kv_cache=kv_cache,
+        workspace_buffer=ws,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=aligned_uniform,
+        seq_lens=seq_lens,
+        max_seq_len=128,
+        sparse_mla_top_k=128,
+        backend="trtllm-gen",
+    )
+    assert captured_tables[2].data_ptr() == aligned_uniform.data_ptr()
+
+
+def test_trtllm_gen_lse_autotune_workspace_accounts_for_split_kv_scratch() -> None:
+    """P1-B: Bucket capping and get_valid_tactics must account for split-KV GMEM scratch."""
+    import flashinfer.mla._core as mla_core
+
+    ws_4m = torch.zeros(4 * 1024 * 1024, dtype=torch.uint8)
+    # Reproducer: SM=148, H=97->128, Q=1, K=2048, workspace=4 MiB, LSE=True.
+    # B=12 exhausts 4 MiB on LSE stats alone leaving 0 scratch bytes; only B=1, 2 fit.
+    buckets_4m = mla_core._compute_mla_decode_buckets(
+        ws_4m,
+        ("trtllm-gen",),
+        q_len=1,
+        num_heads=97,
+        kv_lora_rank=512,
+        max_seq_len=2048,
+        device=torch.device("cpu"),
+        cute_dsl_impl="auto",
+        sinks=None,
+        lse_requested=True,
+        sparse_mla_top_k=2048,
+        sm_count=148,
+        qk_rope_head_dim=64,
+        page_size=32,
+    )
+    assert buckets_4m == (1, 2)
+
+    runner_4m_lse = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=torch.zeros((64, 1, 32, 576), dtype=torch.bfloat16),
+        max_seq_len=2048,
+        sparse_mla_top_k=2048,
+        return_lse=True,
+        workspace_size=4 * 1024 * 1024,
+        sm_count=148,
+    )
+    for b in (1, 2):
+        assert runner_4m_lse.get_valid_tactics(
+            [torch.empty((b, 1, 97, 576), dtype=torch.bfloat16)], None
+        ) == [-1]
+    for b in (4, 8, 12):
+        assert (
+            runner_4m_lse.get_valid_tactics(
+                [torch.empty((b, 1, 97, 576), dtype=torch.bfloat16)], None
+            )
+            == []
+        )
+
+    # Non-monotonic workspace (15 MiB): B=56 disables split-KV (0 scratch, 15 MiB LSE),
+    # while B=32 still splits KV (9 MiB LSE + >8 MiB scratch > 15 MiB) and must be skipped.
+    ws_15m = torch.zeros(15 * 1024 * 1024, dtype=torch.uint8)
+    buckets_15m = mla_core._compute_mla_decode_buckets(
+        ws_15m,
+        ("trtllm-gen",),
+        q_len=1,
+        num_heads=97,
+        kv_lora_rank=512,
+        max_seq_len=2048,
+        device=torch.device("cpu"),
+        cute_dsl_impl="auto",
+        sinks=None,
+        lse_requested=True,
+        sparse_mla_top_k=2048,
+        sm_count=148,
+        qk_rope_head_dim=64,
+        page_size=32,
+    )
+    assert max(buckets_15m) == 56
+    runner_15m_lse = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=torch.zeros((64, 1, 32, 576), dtype=torch.bfloat16),
+        max_seq_len=2048,
+        sparse_mla_top_k=2048,
+        return_lse=True,
+        workspace_size=15 * 1024 * 1024,
+        sm_count=148,
+    )
+    for b in (1, 2, 4, 8, 16, 56):
+        assert runner_15m_lse.get_valid_tactics(
+            [torch.empty((b, 1, 97, 576), dtype=torch.bfloat16)], None
+        ) == [-1]
+    assert (
+        runner_15m_lse.get_valid_tactics(
+            [torch.empty((32, 1, 97, 576), dtype=torch.bfloat16)], None
+        )
+        == []
+    )
+
+    # Under-provisioned 2 MiB workspace: even B=1 needs >2 MiB (LSE + split-KV scratch).
+    ws_2m = torch.zeros(2 * 1024 * 1024, dtype=torch.uint8)
+    buckets_2m = mla_core._compute_mla_decode_buckets(
+        ws_2m,
+        ("trtllm-gen",),
+        q_len=1,
+        num_heads=97,
+        kv_lora_rank=512,
+        max_seq_len=2048,
+        device=torch.device("cpu"),
+        cute_dsl_impl="auto",
+        sinks=None,
+        lse_requested=True,
+        sparse_mla_top_k=2048,
+        sm_count=148,
+        qk_rope_head_dim=64,
+        page_size=32,
+    )
+    assert buckets_2m == (1,)
+    runner_2m_lse = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=torch.zeros((64, 1, 32, 576), dtype=torch.bfloat16),
+        max_seq_len=2048,
+        sparse_mla_top_k=2048,
+        return_lse=True,
+        workspace_size=2 * 1024 * 1024,
+        sm_count=148,
+    )
+    assert (
+        runner_2m_lse.get_valid_tactics(
+            [torch.empty((1, 1, 97, 576), dtype=torch.bfloat16)], None
+        )
+        == []
+    )
+
+    # LSE=False with constrained 4 MiB workspace still rejects split-KV-overflowing batches
+    # while accepting B=1, 2 (small split) and B=75 (no split-KV).
+    runner_4m_nolse = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=torch.zeros((64, 1, 32, 576), dtype=torch.bfloat16),
+        max_seq_len=2048,
+        sparse_mla_top_k=2048,
+        return_lse=False,
+        workspace_size=4 * 1024 * 1024,
+        sm_count=148,
+    )
+    for b in (1, 2, 75):
+        assert runner_4m_nolse.get_valid_tactics(
+            [torch.empty((b, 1, 97, 576), dtype=torch.bfloat16)], None
+        ) == [-1]
+    for b in (4, 8, 12):
+        assert (
+            runner_4m_nolse.get_valid_tactics(
+                [torch.empty((b, 1, 97, 576), dtype=torch.bfloat16)], None
+            )
+            == []
+        )
+
+    # Native H=96 (3 x Q32) uses less LSE + scratch than padded H=97->128 at 4 MiB.
+    buckets_h96 = mla_core._compute_mla_decode_buckets(
+        ws_4m,
+        ("trtllm-gen",),
+        q_len=1,
+        num_heads=96,
+        kv_lora_rank=512,
+        max_seq_len=2048,
+        device=torch.device("cpu"),
+        cute_dsl_impl="auto",
+        sinks=None,
+        lse_requested=True,
+        sparse_mla_top_k=2048,
+        sm_count=148,
+        qk_rope_head_dim=64,
+        page_size=32,
+    )
+    assert max(buckets_h96) >= max(buckets_4m)
+    for b in buckets_h96:
+        assert runner_4m_lse.get_valid_tactics(
+            [torch.empty((b, 1, 96, 576), dtype=torch.bfloat16)], None
+        ) == [-1]
+
+
+def test_mla_kv_head_and_device_validation(monkeypatch) -> None:
+    """P1-C: Reject non-unit MLA KV heads (including 0) and mismatched query/KV devices."""
+    import flashinfer.mla._core as mla_core
+    import flashinfer.mla._utils as mla_utils
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+
+    launch_calls = 0
+
+    def fake_native_run(*args):
+        nonlocal launch_calls
+        launch_calls += 1
+
+    class _FakeMod:
+        trtllm_paged_attention_decode = staticmethod(fake_native_run)
+
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr(trtllm_mod, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+
+    q = torch.randn((2, 1, 96, 576), dtype=torch.bfloat16)
+    bt = torch.zeros((2, 1, 128), dtype=torch.int32)
+    sl = torch.full((2,), 128, dtype=torch.int32)
+    ws = torch.zeros(1024, dtype=torch.uint8)
+
+    for bad_kv_heads in (0, 2):
+        bad_kv = torch.zeros((4, bad_kv_heads, 32, 576), dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match="1 KV head"):
+            mla_utils._check_mla_query_kv_shape(q, bad_kv, 512, 64)
+        with pytest.raises(ValueError, match="1 KV head"):
+            mla_core._mla_with_kv_cache_impl(
+                query=q,
+                kv_cache=bad_kv,
+                workspace_buffer=ws,
+                qk_nope_head_dim=128,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                block_tables=bt,
+                seq_lens=sl,
+                max_seq_len=128,
+                sparse_mla_top_k=128,
+                backend="trtllm-gen",
+            )
+        runner = _make_mock_trtllm_runner(native_run=fake_native_run, kv_cache=bad_kv)
+        with pytest.raises(ValueError, match="kv_cache must have shape"):
+            runner.forward(
+                [q, bt, sl, torch.empty((2, 1, 96, 512), dtype=torch.bfloat16)]
+            )
+
+    # Mismatched query/KV devices (cpu vs meta).
+    meta_kv = torch.empty((4, 1, 32, 576), dtype=torch.bfloat16, device="meta")
+    with pytest.raises(ValueError, match="same device"):
+        mla_utils._check_mla_query_kv_shape(q, meta_kv, 512, 64)
+    with pytest.raises(ValueError, match="same device"):
+        mla_core._mla_with_kv_cache_impl(
+            query=q,
+            kv_cache=meta_kv,
+            workspace_buffer=ws,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=bt,
+            seq_lens=sl,
+            max_seq_len=128,
+            sparse_mla_top_k=128,
+            backend="trtllm-gen",
+        )
+    runner_meta = _make_mock_trtllm_runner(native_run=fake_native_run, kv_cache=meta_kv)
+    with pytest.raises(ValueError, match="same device"):
+        runner_meta.forward(
+            [q, bt, sl, torch.empty((2, 1, 96, 512), dtype=torch.bfloat16)]
+        )
+
+    # Zero query heads rejected cleanly before native launch.
+    good_kv = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    runner_good = _make_mock_trtllm_runner(native_run=fake_native_run, kv_cache=good_kv)
+    with pytest.raises(ValueError, match="num_qo_heads must be positive"):
+        runner_good.forward(
+            [
+                torch.empty((2, 1, 0, 576), dtype=torch.bfloat16),
+                bt,
+                sl,
+                torch.empty((2, 1, 0, 512), dtype=torch.bfloat16),
+            ]
+        )
+    assert launch_calls == 0
+
+
+def test_mla_overlapping_lse_and_out_views_rejected_before_launch(monkeypatch) -> None:
+    """P2-2: Reject overlapping/broadcast LSE and output views before staging or launch."""
+    import flashinfer.mla._core as mla_core
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+
+    launch_calls = 0
+
+    def fake_native_run(*args):
+        nonlocal launch_calls
+        launch_calls += 1
+        out_exec = args[0]
+        lse_exec = args[28]
+        out_exec.fill_(1.0)
+        if lse_exec is not None:
+            lse_exec.copy_(
+                torch.arange(lse_exec.numel(), dtype=torch.float32).reshape_as(lse_exec)
+            )
+
+    class _FakeMod:
+        trtllm_paged_attention_decode = staticmethod(fake_native_run)
+
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr(trtllm_mod, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    query = torch.randn((2, 2, 96, 576), dtype=torch.bfloat16)
+    block_tables = torch.zeros((2, 2, 128), dtype=torch.int32)
+    seq_lens = torch.full((2,), 128, dtype=torch.int32)
+    ws = torch.zeros(16 * 1024 * 1024, dtype=torch.uint8)
+
+    bad_lse_views = [
+        # 2D unfold (4, 96) with strides (1, 1)
+        torch.empty(99, dtype=torch.float32).unfold(0, 96, 1),
+        # 3D broadcast (2, 2, 96) with strides (0, 0, 1)
+        torch.empty((1, 1, 96), dtype=torch.float32).expand(2, 2, 96),
+        # 3D unfold (2, 2, 96) with strides (2, 1, 1)
+        torch.empty(99, dtype=torch.float32).unfold(0, 96, 1).view(2, 2, 96),
+        # 2D 1-element row overlap (4, 96) with strides (95, 1)
+        torch.empty(400, dtype=torch.float32).as_strided((4, 96), (95, 1)),
+    ]
+    for bad_lse in bad_lse_views:
+        with pytest.raises(ValueError, match="overlapping|broadcast"):
+            mla_core._mla_with_kv_cache_impl(
+                query=query,
+                kv_cache=kv_cache,
+                workspace_buffer=ws,
+                qk_nope_head_dim=128,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                max_seq_len=128,
+                sparse_mla_top_k=128,
+                lse=bad_lse,
+                return_lse=True,
+                backend="trtllm-gen",
+            )
+    assert launch_calls == 0
+
+    # Direct runner path also rejects 2D unfold LSE before native launch.
+    direct_unfold = torch.empty(99, dtype=torch.float32).unfold(0, 96, 1)
+    runner = _make_mock_trtllm_runner(
+        native_run=fake_native_run,
+        kv_cache=kv_cache,
+        return_lse=True,
+        lse=direct_unfold,
+    )
+    with pytest.raises(ValueError, match="overlapping"):
+        runner.forward(
+            [
+                query,
+                block_tables,
+                seq_lens,
+                torch.empty((2, 2, 96, 512), dtype=torch.bfloat16),
+            ]
+        )
+    assert launch_calls == 0
+
+    # Overlapping / broadcast output views rejected before launch.
+    broadcast_out = torch.empty((1, 1, 96, 512), dtype=torch.bfloat16).expand(
+        2, 2, 96, 512
+    )
+    with pytest.raises(ValueError, match="overlapping|broadcast"):
+        mla_core._mla_with_kv_cache_impl(
+            query=query,
+            kv_cache=kv_cache,
+            workspace_buffer=ws,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            max_seq_len=128,
+            sparse_mla_top_k=128,
+            out=broadcast_out,
+            backend="trtllm-gen",
+        )
+    assert launch_calls == 0
+
+    # Non-overlapping strided LSE views (transposed, step-2, padded) still succeed.
+    for valid_lse in (
+        torch.empty((96, 4), dtype=torch.float32).t(),
+        torch.empty((4, 192), dtype=torch.float32)[:, ::2],
+        torch.empty((4, 128), dtype=torch.float32)[:, :96],
+    ):
+        _, ret_lse = mla_core._mla_with_kv_cache_impl(
+            query=query,
+            kv_cache=kv_cache,
+            workspace_buffer=ws,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            max_seq_len=128,
+            sparse_mla_top_k=128,
+            lse=valid_lse,
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+        assert ret_lse is valid_lse
+    assert launch_calls == 3
+
+
+def test_cute_dsl_ragged_supplied_lse_validated_unconditionally_and_no_silent_swap(
+    monkeypatch,
+) -> None:
+    """P2-3: Validate ragged supplied LSE even when return_lse=False; restrict _profile_lse swap."""
+    import flashinfer.mla._core as mla_core
+    from flashinfer.mla._batch_mla._backends.cute_dsl_monolithic_backend import (
+        _BatchMLAPagedAttentionCuteDslMonolithicBackend,
+    )
+
+    # 1. Dispatcher ragged path must reject wrong-sized and overlapping lse even when return_lse=False.
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr(
+        mla_core, "_cute_dsl_incompatibility_reason", lambda *a, **kw: None
+    )
+    runner_constructed = False
+
+    def fail_from_functional(*args, **kwargs):
+        nonlocal runner_constructed
+        runner_constructed = True
+        raise AssertionError("CuTe runner should not be constructed for invalid LSE")
+
+    monkeypatch.setattr(
+        _BatchMLAPagedAttentionCuteDslMonolithicBackend,
+        "from_functional",
+        classmethod(fail_from_functional),
+    )
+
+    q_rag = torch.randn((4, 128, 576), dtype=torch.bfloat16)
+    kv = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    ws = torch.zeros(16 * 1024 * 1024, dtype=torch.uint8)
+    bt = torch.zeros((2, 4), dtype=torch.int32)
+    sl = torch.full((2,), 64, dtype=torch.int32)
+    cum_q = torch.tensor([0, 2, 4], dtype=torch.int32)
+
+    with pytest.raises(ValueError):
+        mla_core._mla_with_kv_cache_impl(
+            query=q_rag,
+            kv_cache=kv,
+            workspace_buffer=ws,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=bt,
+            seq_lens=sl,
+            max_seq_len=128,
+            cum_seq_lens_q=cum_q,
+            max_q_len=2,
+            lse=torch.empty((99, 128), dtype=torch.float32),
+            return_lse=False,
+            backend="cute-dsl",
+        )
+    with pytest.raises(ValueError, match="overlapping|broadcast"):
+        mla_core._mla_with_kv_cache_impl(
+            query=q_rag,
+            kv_cache=kv,
+            workspace_buffer=ws,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=bt,
+            seq_lens=sl,
+            max_seq_len=128,
+            cum_seq_lens_q=cum_q,
+            max_q_len=2,
+            lse=torch.empty(131, dtype=torch.float32).unfold(0, 128, 1),
+            return_lse=False,
+            backend="cute-dsl",
+        )
+    assert not runner_constructed
+
+    # 2. Direct CuTe backend must NEVER substitute _profile_lse on ragged calls or wrong-head LSE.
+    backend = _BatchMLAPagedAttentionCuteDslMonolithicBackend(ws)
+    backend._is_planned = False
+    backend.kv_cache = kv
+    backend.kv_lora_rank = 512
+    backend.qk_rope_head_dim = 64
+    backend.max_seq_len = 128
+    backend.softmax_scale = 1.0
+    backend.output_scale = 1.0
+    backend.out_dtype = torch.bfloat16
+    backend.is_var_seq = False
+    backend.enable_pdl = False
+    backend.return_lse = False
+    backend.return_lse_base = "basee"
+    backend.enable_dcp = False
+    backend.cp_world = 1
+    backend.cp_rank = 0
+    backend._profile_lse = None
+
+    seen_lse: list[torch.Tensor] = []
+    backend._functional_run = lambda **kw: seen_lse.append(kw["lse"])
+
+    wrong_ragged_lse = torch.empty((99, 128), dtype=torch.float32)
+    backend.lse = wrong_ragged_lse
+    backend.forward(
+        [q_rag, bt, sl, torch.empty((4, 128, 512), dtype=torch.bfloat16)],
+        cum_seq_lens_q=cum_q,
+        max_q_len=2,
+    )
+    assert seen_lse[-1] is wrong_ragged_lse
+
+    wrong_head_lse = torch.empty((8, 64), dtype=torch.float32)
+    backend.lse = wrong_head_lse
+    backend.forward(
+        [
+            torch.randn((2, 4, 128, 576), dtype=torch.bfloat16),
+            bt,
+            sl,
+            torch.empty((2, 4, 128, 512), dtype=torch.bfloat16),
+        ]
+    )
+    assert seen_lse[-1] is wrong_head_lse
+
+    # Valid caller LSE is still shielded by _profile_lse during do_preparation=True
+    # even when the profiling batch equals the caller batch.
+    valid_uniform_lse = torch.empty((8, 128), dtype=torch.float32)
+    backend.lse = valid_uniform_lse
+    backend.forward(
+        [
+            torch.randn((2, 4, 128, 576), dtype=torch.bfloat16),
+            bt,
+            sl,
+            torch.empty((2, 4, 128, 512), dtype=torch.bfloat16),
+        ],
+        do_preparation=True,
+    )
+    assert seen_lse[-1] is not valid_uniform_lse
+    assert tuple(seen_lse[-1].shape) == (8, 128)
+
+
+@pytest.mark.parametrize("q_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_trtllm_gen_singleton_query_invalid_token_stride_compacted(
+    q_dtype: torch.dtype,
+) -> None:
+    """P2-4: Singleton token views with non-16B-aligned token stride must get contiguous strides."""
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=q_dtype)
+    captured_queries: list[torch.Tensor] = []
+
+    def fake_native_run(*args):
+        captured_queries.append(args[2])
+
+    runner = _make_mock_trtllm_runner(native_run=fake_native_run, kv_cache=kv_cache)
+
+    raw = (
+        torch.arange(55297, dtype=torch.int32)
+        .remainder(17)
+        .to(torch.float32)
+        .to(q_dtype)
+    )
+    # Ragged 3D singleton [1, 96, 576] with invalid stride (55297, 576, 1) that is_contiguous().
+    q_ragged = raw.as_strided((1, 96, 576), (55297, 576, 1))
+    assert q_ragged.is_contiguous()
+    assert (q_ragged.stride(0) * q_ragged.element_size()) % 16 != 0
+    runner.forward(
+        [
+            q_ragged,
+            torch.zeros((1, 128), dtype=torch.int32),
+            torch.tensor([128], dtype=torch.int32),
+            torch.empty((1, 96, 512), dtype=torch.bfloat16),
+        ],
+        cum_seq_lens_q=torch.tensor([0, 1], dtype=torch.int32),
+        max_q_len=1,
+    )
+    q_exec_rag = captured_queries[-1]
+    assert q_exec_rag.stride() == (96 * 576, 576, 1)
+    assert (q_exec_rag.stride(0) * q_exec_rag.element_size()) % 16 == 0
+    assert q_exec_rag.data_ptr() % 16 == 0
+    assert torch.equal(q_exec_rag.view(torch.uint8), q_ragged.view(torch.uint8))
+
+    # Uniform 4D singleton [1, 1, 96, 576] with invalid token stride (55297, 55297, 576, 1).
+    q_uniform = raw.as_strided((1, 1, 96, 576), (55297, 55297, 576, 1))
+    assert q_uniform.is_contiguous()
+    runner.forward(
+        [
+            q_uniform,
+            torch.zeros((1, 1, 128), dtype=torch.int32),
+            torch.tensor([128], dtype=torch.int32),
+            torch.empty((1, 1, 96, 512), dtype=torch.bfloat16),
+        ]
+    )
+    q_exec_uni = captured_queries[-1]
+    assert q_exec_uni.stride() == (96 * 576, 576, 1)
+    assert (q_exec_uni.stride(0) * q_exec_uni.element_size()) % 16 == 0
+    assert q_exec_uni.data_ptr() % 16 == 0
+    assert torch.equal(q_exec_uni.view(torch.uint8), q_ragged.view(torch.uint8))
+
+
+def test_trtllm_gen_split_kv_scratch_respects_grouped_mla_dtype_gate() -> None:
+    """Dense grouped-MLA scratch heuristic must match fmhaKernels.cuh dtype eligibility."""
+    import flashinfer.mla._core as mla_core
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+
+    # At B=16, Q=4, H=32, K=2048, page=32, D=576/512, SM=148:
+    # - BF16/BF16 and E4M3/E4M3 select grouped Q64 (32 base CTAs -> 4 KV splits, >8 MiB scratch).
+    # - FP16/FP16 and mixed BF16/E4M3 are ineligible for grouped MLA and select SwapsMmaAb Q16
+    #   (128 base CTAs -> 1 KV split, 0 scratch).
+    for q_dt, kv_dt in (
+        (torch.bfloat16, torch.bfloat16),
+        (torch.float8_e4m3fn, torch.float8_e4m3fn),
+    ):
+        scratch = trtllm_mod._trtllm_gen_mla_split_kv_scratch_bytes(
+            batch_size=16,
+            q_len=4,
+            padded_heads=32,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            page_size=32,
+            max_seq_len=2048,
+            sparse_mla_top_k=0,
+            sm_count=148,
+            q_dtype=q_dt,
+            kv_dtype=kv_dt,
+            out_dtype=torch.bfloat16,
+        )
+        assert scratch > 8 * 1024 * 1024
+
+    for q_dt, kv_dt in (
+        (torch.float16, torch.float16),
+        (torch.bfloat16, torch.float8_e4m3fn),
+    ):
+        scratch = trtllm_mod._trtllm_gen_mla_split_kv_scratch_bytes(
+            batch_size=16,
+            q_len=4,
+            padded_heads=32,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            page_size=32,
+            max_seq_len=2048,
+            sparse_mla_top_k=0,
+            sm_count=148,
+            q_dtype=q_dt,
+            kv_dtype=kv_dt,
+            out_dtype=torch.bfloat16,
+        )
+        assert scratch == 0
+
+    # With a 4 MiB workspace (LSE=False), B=16 fits for FP16 (0 scratch) but not BF16 (>8 MiB).
+    runner_bf16 = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=torch.zeros((64, 1, 32, 576), dtype=torch.bfloat16),
+        max_seq_len=2048,
+        sparse_mla_top_k=0,
+        return_lse=False,
+        workspace_size=4 * 1024 * 1024,
+        sm_count=148,
+    )
+    runner_fp16 = _make_mock_trtllm_runner(
+        native_run=lambda *a: None,
+        kv_cache=torch.zeros((64, 1, 32, 576), dtype=torch.float16),
+        max_seq_len=2048,
+        sparse_mla_top_k=0,
+        return_lse=False,
+        workspace_size=4 * 1024 * 1024,
+        sm_count=148,
+    )
+    assert (
+        runner_bf16.get_valid_tactics(
+            [torch.empty((16, 4, 32, 576), dtype=torch.bfloat16)], None
+        )
+        == []
+    )
+    assert runner_fp16.get_valid_tactics(
+        [torch.empty((16, 4, 32, 576), dtype=torch.float16)], None
+    ) == [-1]
+
+    # With a 2 MiB workspace and LSE=True (lse_cap == 16 at Q=4->256, H=32):
+    # FP16 fits B=16 (SwapsMmaAb, 0 scratch, 2 MiB LSE) while BF16 uses grouped Q64
+    # for every batch <= 16 and cannot reach B=16.
+    ws_2m = torch.zeros(2 * 1024 * 1024, dtype=torch.uint8)
+    buckets_bf16 = mla_core._compute_mla_decode_buckets(
+        ws_2m,
+        ("trtllm-gen",),
+        q_len=4,
+        num_heads=32,
+        kv_lora_rank=512,
+        max_seq_len=2048,
+        device=torch.device("cpu"),
+        cute_dsl_impl="auto",
+        sinks=None,
+        lse_requested=True,
+        sparse_mla_top_k=0,
+        sm_count=148,
+        qk_rope_head_dim=64,
+        page_size=32,
+        q_dtype=torch.bfloat16,
+        kv_dtype=torch.bfloat16,
+    )
+    buckets_fp16 = mla_core._compute_mla_decode_buckets(
+        ws_2m,
+        ("trtllm-gen",),
+        q_len=4,
+        num_heads=32,
+        kv_lora_rank=512,
+        max_seq_len=2048,
+        device=torch.device("cpu"),
+        cute_dsl_impl="auto",
+        sinks=None,
+        lse_requested=True,
+        sparse_mla_top_k=0,
+        sm_count=148,
+        qk_rope_head_dim=64,
+        page_size=32,
+        q_dtype=torch.float16,
+        kv_dtype=torch.float16,
+    )
+    assert max(buckets_fp16) == 16
+    assert max(buckets_bf16) < 16
+
+
+def test_direct_runners_never_mask_invalid_lse_or_overlapping_out() -> None:
+    """Direct TRTLLM-GEN and CuTe runners must not silently swap invalid caller LSE or launch on overlapping out."""
+    from flashinfer.autotuner.autotuner import _profile_measurement_scope
+    from flashinfer.mla._batch_mla._backends.cute_dsl_monolithic_backend import (
+        _BatchMLAPagedAttentionCuteDslMonolithicBackend,
+    )
+    import flashinfer.mla._utils as mla_utils
+
+    ws = torch.zeros(16 * 1024 * 1024, dtype=torch.uint8)
+    kv = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    q = torch.randn((2, 4, 96, 576), dtype=torch.bfloat16)
+    bt = torch.zeros((2, 4, 128), dtype=torch.int32)
+    sl = torch.full((2,), 128, dtype=torch.int32)
+    out = torch.empty((2, 4, 96, 512), dtype=torch.bfloat16)
+
+    launch_calls = 0
+
+    def fake_run(*args):
+        nonlocal launch_calls
+        launch_calls += 1
+
+    # 1. Direct TRTLLM-GEN runner rejects invalid caller LSE (non-multiple-of-q_len, wrong dtype/device, overlap).
+    bad_trt_lses = [
+        torch.empty((5, 96), dtype=torch.float32),
+        torch.empty((4, 96), dtype=torch.float16),
+        torch.empty((4, 96), dtype=torch.float32, device="meta"),
+        torch.empty(99, dtype=torch.float32).unfold(0, 96, 1),
+    ]
+    for bad_lse in bad_trt_lses:
+        runner = _make_mock_trtllm_runner(
+            native_run=fake_run,
+            kv_cache=kv,
+            return_lse=False,
+            lse=bad_lse,
+        )
+        with pytest.raises(ValueError):
+            runner.forward([q, bt, sl, out])
+
+    # 2. Direct TRTLLM-GEN runner rejects overlapping/broadcast out BEFORE native launch.
+    runner_no_lse = _make_mock_trtllm_runner(native_run=fake_run, kv_cache=kv)
+    for bad_out in (
+        torch.empty(2 * 4 * 96 * 512, dtype=torch.bfloat16).as_strided(
+            (2, 4, 96, 512), (512, 512, 512, 1)
+        ),
+        torch.empty((1, 1, 96, 512), dtype=torch.bfloat16).expand(2, 4, 96, 512),
+    ):
+        with pytest.raises(ValueError, match="overlapping|broadcast"):
+            runner_no_lse.forward([q, bt, sl, bad_out])
+
+    # 3. Zero page_size rejected cleanly with ValueError in both _utils and functional validator.
+    for bad_kv in (
+        torch.zeros((4, 0, 576), dtype=torch.bfloat16),
+        torch.zeros((4, 1, 0, 576), dtype=torch.bfloat16),
+    ):
+        with pytest.raises(ValueError, match="page_size"):
+            mla_utils._check_mla_query_kv_shape(q, bad_kv, 512, 64)
+    runner_zero_ps = _make_mock_trtllm_runner(
+        native_run=fake_run,
+        kv_cache=torch.zeros((4, 1, 0, 576), dtype=torch.bfloat16),
+    )
+    with pytest.raises(ValueError, match="page_size"):
+        runner_zero_ps.forward([q, bt, sl, out])
+    assert launch_calls == 0
+
+    # 4. Direct CuTe monolithic runner never substitutes _profile_lse for invalid caller LSE
+    # and never leaks mutable _profile_lse when self.lse is None outside profiling.
+    backend = _BatchMLAPagedAttentionCuteDslMonolithicBackend(ws)
+    backend._is_planned = False
+    backend.kv_cache = kv
+    backend.kv_lora_rank = 512
+    backend.qk_rope_head_dim = 64
+    backend.max_seq_len = 128
+    backend.softmax_scale = 1.0
+    backend.output_scale = 1.0
+    backend.out_dtype = torch.bfloat16
+    backend.is_var_seq = False
+    backend.enable_pdl = False
+    backend.return_lse = False
+    backend.return_lse_base = "basee"
+    backend.enable_dcp = False
+    backend.cp_world = 1
+    backend.cp_rank = 0
+    backend._profile_lse = None
+
+    seen_lse: list[object] = []
+    backend._functional_run = lambda **kw: seen_lse.append(kw["lse"])
+
+    q_cute = torch.randn((2, 4, 128, 576), dtype=torch.bfloat16)
+    bt_cute = torch.zeros((2, 4), dtype=torch.int32)
+    out_cute = torch.empty((2, 4, 128, 512), dtype=torch.bfloat16)
+    for bad_cute_lse in (
+        torch.empty((4, 128), dtype=torch.float16),
+        torch.empty((4, 128), dtype=torch.float32, device="meta"),
+        torch.empty((128, 4), dtype=torch.float32).t(),
+        torch.empty(131, dtype=torch.float32).unfold(0, 128, 1),
+    ):
+        backend.lse = bad_cute_lse
+        backend.forward([q_cute, bt_cute, sl, out_cute])
+        assert seen_lse[-1] is bad_cute_lse
+
+    # When lse=None and return_lse=True: real execution passes None (no shared _profile_lse alias),
+    # while profiling (do_preparation or _profile_measurement_scope) reuses _profile_lse.
+    backend.lse = None
+    backend.return_lse = True
+    backend.forward([q_cute, bt_cute, sl, out_cute])
+    assert seen_lse[-1] is None
+    backend.forward([q_cute, bt_cute, sl, out_cute], do_preparation=True)
+    assert seen_lse[-1] is backend._profile_lse
+    assert tuple(backend._profile_lse.shape) == (8, 128)
+    with _profile_measurement_scope():
+        backend.forward([q_cute, bt_cute, sl, out_cute])
+    assert seen_lse[-1] is backend._profile_lse

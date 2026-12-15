@@ -229,6 +229,12 @@ void trtllm_paged_attention_launcher(
   if (is_causal && window_left >= 0 && window_right == -1) {
     window_right = 0;
   }
+  if (num_qo_heads <= 0 || num_kv_heads <= 0) {
+    std::ostringstream err_msg;
+    err_msg << "num_qo_heads and num_kv_heads must be positive, got num_kv_heads: " << num_kv_heads
+            << " and num_qo_heads: " << num_qo_heads;
+    FLASHINFER_ERROR(err_msg.str());
+  }
   if (num_qo_heads % num_kv_heads != 0) {
     std::ostringstream err_msg;
     err_msg << "num_qo_heads must be a multiple of num_kv_heads, got num_kv_heads: " << num_kv_heads
@@ -345,7 +351,17 @@ void trtllm_paged_attention_launcher(
           : (sparse_mla_top_k_lens != nullptr ? TrtllmGenSparseMlaType::DynamicTokenSparse
                                               : TrtllmGenSparseMlaType::StaticTokenSparse);
   runner_params.mSparseMlaTopK = sparse_mla_top_k;
+  if (sparse_mla_top_k > 0 && batch_size > 0 && sum_seq_q > 0) {
+    TVM_FFI_CHECK(
+        block_tables != nullptr && reinterpret_cast<std::uintptr_t>(block_tables) % 16 == 0,
+        ValueError)
+        << "sparse MLA block_tables must be non-null and 16-byte aligned";
+  }
   bool const is_mla_decode = runner_params.isMla();
+  if (is_mla_decode) {
+    TVM_FFI_CHECK(num_kv_heads == 1, ValueError)
+        << "MLA attention requires num_kv_heads == 1, got " << num_kv_heads;
+  }
   runner_params.sparseMlaTopKLensPtr = sparse_mla_top_k_lens;
   runner_params.mHasSlidingWindowKvPool = has_sliding_window_kv_pool;
   // Static token-sparse MQA: one-token pages and one CTA per query token holding all its heads.
@@ -575,6 +591,14 @@ void trtllm_paged_attention_decode(
   for (int i = 0; i < key_cache.ndim(); i++) {
     TVM_FFI_ICHECK_EQ(key_cache.size(i), value_cache.size(i));
   }
+  TVM_FFI_ICHECK_EQ(key_cache.device().device_type, query.device().device_type)
+      << "key_cache must be on the same device as query";
+  TVM_FFI_ICHECK_EQ(key_cache.device().device_id, query.device().device_id)
+      << "key_cache must be on the same device as query";
+  TVM_FFI_ICHECK_EQ(value_cache.device().device_type, query.device().device_type)
+      << "value_cache must be on the same device as query";
+  TVM_FFI_ICHECK_EQ(value_cache.device().device_id, query.device().device_id)
+      << "value_cache must be on the same device as query";
   auto o_data_type = dl_dtype_to_tllm_data_type(out.dtype());
   int sum_seq_q = query.size(0);
   int num_qo_heads = query.size(1);
@@ -617,6 +641,10 @@ void trtllm_paged_attention_decode(
   TVM_FFI_ICHECK_EQ(key_cache.stride(-1), 1) << "key_cache must have unit innermost stride";
   TVM_FFI_ICHECK_EQ(value_cache.stride(-1), 1) << "value_cache must have unit innermost stride";
   TVM_FFI_ICHECK(block_tables.IsContiguous()) << "block_tables must be contiguous";
+  if (sparse_mla_top_k > 0 && block_tables.numel() > 0) {
+    TVM_FFI_ICHECK(reinterpret_cast<std::uintptr_t>(block_tables.data_ptr()) % 16 == 0)
+        << "sparse MLA block_tables must be 16-byte aligned";
+  }
   TVM_FFI_ICHECK(seq_lens.IsContiguous()) << "seq_lens must be contiguous";
   if (cum_seq_lens_q.has_value()) {
     TVM_FFI_ICHECK(cum_seq_lens_q.value().IsContiguous()) << "cum_seq_lens_q must be contiguous";
@@ -1017,6 +1045,12 @@ void trtllm_ragged_attention_launcher(
   int64_t const window_right = is_causal && window_left >= 0 ? 0 : -1;
   validateTrtllmGenWindowConfig(is_causal, window_left, window_right,
                                 /*has_variable_window=*/false);
+  if (num_qo_heads <= 0 || num_kv_heads <= 0) {
+    std::ostringstream err_msg;
+    err_msg << "num_qo_heads and num_kv_heads must be positive, got num_kv_heads: " << num_kv_heads
+            << " and num_qo_heads: " << num_qo_heads;
+    FLASHINFER_ERROR(err_msg.str());
+  }
   if (num_qo_heads % num_kv_heads != 0) {
     std::ostringstream err_msg;
     err_msg << "num_qo_heads must be a multiple of num_kv_heads, got num_kv_heads: " << num_kv_heads

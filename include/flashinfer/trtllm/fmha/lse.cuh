@@ -28,9 +28,14 @@ namespace flashinfer {
 // lse[token_idx, head_idx] lives at
 //     lse + token_idx * lse_stride_tokens + head_idx * lse_stride_heads.
 // Each thread handles one (token, head) pair indexed by elem_idx in [0, num_tokens*num_heads_q).
+// Compute scaled log-sum-exp from natural-log max `m` and denominator `d`:
+//   lse = lse_scale * (log2e * m + log2(d)) = (lse_scale * log2e) * m + lse_scale * log2(d).
+// Precomputing m_scale = float(double(lse_scale) * log2e_d) eliminates intermediate FP32 overflow
+// in `log2e * m` when computing natural-log LSE (m_scale == 1.0f) for extreme finite sinks
+// (e.g. m = 3e38, d = 1), while preserving exact base-2 behavior (lse_scale == 1.0f -> log2e).
 __global__ void ComputeLSEFromMDKernel(float2* __restrict__ md, float* __restrict__ lse,
-                                       int num_heads_q, int64_t lse_stride_tokens, float lse_scale,
-                                       int64_t lse_stride_heads, int n) {
+                                       int num_heads_q, int64_t lse_stride_tokens, float m_scale,
+                                       float lse_scale, int64_t lse_stride_heads, int n) {
   int elem_idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (elem_idx >= n) return;
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -43,7 +48,7 @@ __global__ void ComputeLSEFromMDKernel(float2* __restrict__ md, float* __restric
   int head_idx = elem_idx - token_idx * num_heads_q;
   int64_t out_idx = static_cast<int64_t>(token_idx) * lse_stride_tokens +
                     static_cast<int64_t>(head_idx) * lse_stride_heads;
-  lse[out_idx] = lse_scale * (math::log2e * m + math::ptx_log2(d));
+  lse[out_idx] = m_scale * m + lse_scale * math::ptx_log2(d);
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.launch_dependents;");
 #endif
@@ -66,9 +71,11 @@ inline cudaError_t ComputeLSEFromMD(float2* md, float* lse, int num_tokens, int 
   attrs[0].val.programmaticStreamSerializationAllowed = launch_with_pdl;
   config.numAttrs = 1;
   config.attrs = attrs;
+  float const m_scale = static_cast<float>(static_cast<double>(lse_scale) * math::log2e_d);
 
   FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, ComputeLSEFromMDKernel, md, lse, num_heads_q,
-                                          lse_stride_tokens, lse_scale, lse_stride_heads, n));
+                                          lse_stride_tokens, m_scale, lse_scale, lse_stride_heads,
+                                          n));
   return cudaSuccess;
 }
 

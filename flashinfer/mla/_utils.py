@@ -97,12 +97,37 @@ supported_mla_head_dimensions = [
 MLAHeadDimensions.__module__ = "flashinfer.mla._core"
 
 
+def _has_overlapping_strides(tensor: torch.Tensor) -> bool:
+    """Return True if a tensor view may alias multiple logical elements to one slot."""
+    if tensor.numel() <= 1:
+        return False
+    active: List[Tuple[int, int]] = []
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
+        if size <= 1:
+            continue
+        if stride <= 0:
+            return True
+        active.append((stride, size))
+    active.sort()
+    max_offset = 0
+    for stride, size in active:
+        if stride <= max_offset:
+            return True
+        max_offset += (size - 1) * stride
+    return False
+
+
 def _normalize_mla_kv_cache(kv_cache: torch.Tensor) -> torch.Tensor:
     """Expose the native KV head axis without copying caller storage."""
     if kv_cache.ndim == 3:
         return kv_cache.unsqueeze(1)
     if kv_cache.ndim != 4:
         raise ValueError(f"Expected kv_cache.ndim == 3 or 4, got {kv_cache.ndim}")
+    if kv_cache.shape[1] != 1:
+        raise ValueError(
+            "Expected MLA kv_cache to have 1 KV head (shape[1] == 1), "
+            f"got {kv_cache.shape[1]} (shape={tuple(kv_cache.shape)})"
+        )
     return kv_cache
 
 
@@ -127,6 +152,16 @@ def _check_mla_query_kv_shape(
         raise ValueError(f"Expected query.ndim == 3 or 4, got {query.ndim}")
 
     kv_cache = _normalize_mla_kv_cache(kv_cache)
+    if kv_cache.shape[2] <= 0:
+        raise ValueError(
+            "Expected MLA kv_cache to have positive page_size (shape[2] > 0), "
+            f"got {kv_cache.shape[2]} (shape={tuple(kv_cache.shape)})"
+        )
+    if kv_cache.device != query.device:
+        raise ValueError(
+            "Expected query and kv_cache to be on the same device, "
+            f"got {query.device} and {kv_cache.device}"
+        )
 
     is_deepseek_dimensions = (
         kv_lora_rank == deepseek_mla_dimensions.kv_lora_rank
