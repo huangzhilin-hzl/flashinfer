@@ -1,0 +1,62 @@
+tests/autotuner/test_autotune_cache_v2.py
+  h_65d95dfcbf63bf 1702-1709,1711-1726,1761-1819,1836
+  h_65d95dfcbf63bf 1710,1727-1760,1820-1835
+flashinfer/autotuner/autotuner.py
+  h_65d95dfcbf63bf 1361,1367,1369,1374,1377-1379,1384-1388,1402-1406,3738-3745,3749,3775-3777,3849-3857,4256-4264,4560-4563,4998,5097,5148
+  s_41a73c71cc1e07::t_d309adba17f7f2 3752-3774
+flashinfer/mla/_utils.py
+  h_65d95dfcbf63bf 4,113,118-119,121,148-154
+  h_65d95dfcbf63bf 112,114-117,120,122-147,155-157
+tests/cpu/attention/test_sparse_mla_non_pow2_heads.py
+  h_65d95dfcbf63bf 1269,1299-1311,1323-1324,2463-2466,2471-2473,2477,2480-2719,2747,2949-2964,2981-3023,3043-3078
+  s_41a73c71cc1e07::t_0082b2428e6116 2720-2746,2748-2948,2965-2980,3024-3042
+flashinfer/mla/_batch_mla/_backends/cute_dsl_monolithic_backend.py
+  h_65d95dfcbf63bf 503-507,510,512-513,521,533
+flashinfer/mla/_batch_mla/_backends/trtllm_gen_backend.py
+  h_65d95dfcbf63bf 1223-1229,1232,1248-1254
+  s_f46a6987eb8294::t_6f08c7afda517e 1502-1504,1507-1528
+  s_00dae23c1baa6f::t_bba66022d4e63a 1505-1506
+  s_f46a6987eb8294::t_8be152da19308a 1500-1501
+  s_f46a6987eb8294::t_533e3ceab4208f 1529-1531
+  h_65d95dfcbf63bf 1491,1498,1532-1542
+flashinfer/mla/_core.py
+  h_65d95dfcbf63bf 4730-4737,4739-4740
+  h_65d95dfcbf63bf 19,4676-4681,4684-4721
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "b55d734b301af2fcdcbc88c47d5d0ea3f3e6bb1f",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  },
+  "sessions": {
+    "s_00dae23c1baa6f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-bb22-7b52-8230-eed52b328dd1",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_41a73c71cc1e07": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2789c-4488-7292-910d-ab3c46b2b0bf",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    },
+    "s_f46a6987eb8294": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27391-b3b3-7eb0-84cb-314362ef9456",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
