@@ -30,12 +30,13 @@
 // planner-selected PrefillVariant:
 //   - SWAPAB (warp specialized, 64 heads/CTA): the V32 family (DSV3_2 /
 //     GLM_NSA / GLM53_NOPE), num_heads 64 / 128, single cache
-//   - SG (single-group, 16 heads/CTA): V32 family num_heads 8 / 16;
-//     DOTS3_SWA num_heads {8, 16, 32, 64} — SG-only, its D_NOPE=1024 does not
-//     fit the MG layout; DSV4_1 num_heads {8, 16, 32, 64} — also SG-only, its
-//     32-wide quant groups floor the MG XV warp split to zero tiles
-//   - MG (multi-group, 32 heads/CTA): V32 family num_heads >= 32; DSV4
-//     num_heads {8..128}
+//   - SG (single-group, 16 heads/CTA): V32 family num_heads <= 16 (dedicated
+//     8/16, runtime 1..15); DOTS3_SWA and DSV4_1 num_heads 1..128 (dedicated
+//     8/16/32/64, runtime 0) — SG-only because DOTS3_SWA's D_NOPE=1024 does not
+//     fit MG smem and DSV4_1's 32-wide quant groups floor the MG XV warp split
+//   - MG (multi-group, 32 heads/CTA): V32 family num_heads > 16 (dedicated
+//     32/64/128, runtime 17..127); DSV4 num_heads 1..128 (dedicated
+//     8/16/32/64/128, runtime 0)
 //   - MG_DUAL: dual-cache MG variants (DSV4 only)
 //
 // FP8-prefill indices require whole 64-entry rows; DOTS3_SWA also requires
@@ -91,9 +92,10 @@ PrefillLaunchResult launch_prefill_sg(const bf16* Q, const uint8_t* KV_cache,
   using Cfg = PrefillTileCfg<MT>;
   using Resources = Fp8PrefillResources<MT, QkMode, GatherSchedule>;
   constexpr size_t smem_bytes = Resources::SHARED_BYTES;
-  // Ceil-div so NUM_HEADS < HPB (small-TP shards) still launches 1 CTA per token.
-  constexpr int REPLICATE_H = (NUM_HEADS + HPB - 1) / HPB;
-  dim3 grid(cold.num_tokens * REPLICATE_H);
+  // Ceil-div so heads < HPB (small-TP shards) still launches 1 CTA per token.
+  const int heads = NUM_HEADS == 0 ? cold.num_heads : NUM_HEADS;
+  const int replicate_h = (heads + HPB - 1) / HPB;
+  dim3 grid(cold.num_tokens * replicate_h);
   dim3 block(Resources::BLOCK_THREADS);
 
   auto kernel = sparse_mla_prefill_kernel<MT, QkMode, NUM_HEADS, PAGE_BLOCK_SIZE, GatherSchedule>;
@@ -138,8 +140,8 @@ PrefillLaunchResult launch_prefill_swapab(const bf16* Q, const uint8_t* KV_cache
   return {cudaLaunchKernelExC(&config, (const void*)kernel, args), "cudaLaunchKernelExC"};
 }
 
-// Single-cache MG dispatcher. MG_N_HG_T: 1 lets NUM_HEADS=8/16 use a 16-head
-// CTA (NH=8 is internally padded); 2 is the default for NH >= 32.
+// Single-cache MG dispatcher. MG_N_HG_T: 1 lets heads <= 16 use a 16-head
+// CTA; 2 is the default for heads > 16. NUM_HEADS == 0 uses cold.num_heads.
 template <ModelType MT, QkComputeMode QkMode, int NUM_HEADS, int PAGE_BLOCK_SIZE,
           int MG_N_HG_T = MG_N_HG_DEFAULT>
 PrefillLaunchResult launch_prefill_mg(const bf16* Q, const uint8_t* KV_cache,
@@ -148,10 +150,12 @@ PrefillLaunchResult launch_prefill_mg(const bf16* Q, const uint8_t* KV_cache,
                                       const PrefillColdParams& cold) {
   constexpr size_t smem_bytes = SmemLayoutMG<MT, QkMode>::TOTAL;
   constexpr int MG_HEADS_PER_CTA_LOCAL = MG_N_HG_T * HPB;
-  static_assert(NUM_HEADS % MG_HEADS_PER_CTA_LOCAL == 0 || (MG_N_HG_T == 1 && NUM_HEADS < HPB),
-                "NUM_HEADS must fill the MG head tile, except a padded NH=8 tile");
-  constexpr int REPLICATE_H = (NUM_HEADS + MG_HEADS_PER_CTA_LOCAL - 1) / MG_HEADS_PER_CTA_LOCAL;
-  dim3 grid(cold.num_tokens * REPLICATE_H);
+  static_assert(NUM_HEADS == 0 || NUM_HEADS % MG_HEADS_PER_CTA_LOCAL == 0 ||
+                    (MG_N_HG_T == 1 && NUM_HEADS < HPB),
+                "NUM_HEADS must fill the MG head tile, except runtime-H or a padded NH<16 tile");
+  const int heads = NUM_HEADS == 0 ? cold.num_heads : NUM_HEADS;
+  const int replicate_h = (heads + MG_HEADS_PER_CTA_LOCAL - 1) / MG_HEADS_PER_CTA_LOCAL;
+  dim3 grid(cold.num_tokens * replicate_h);
   dim3 block(BLOCK_THREADS);
 
   auto kernel = sparse_mla_prefill_mg_kernel<MT, QkMode, NUM_HEADS, PAGE_BLOCK_SIZE, MG_N_HG_T>;
@@ -175,10 +179,12 @@ PrefillLaunchResult launch_prefill_mg_dual_fulltile(
     cudaStream_t stream, const PrefillColdParams& cold) {
   constexpr size_t smem_bytes = SmemLayoutMG<MT, QkComputeMode::BF16>::TOTAL;
   constexpr int MG_HEADS_PER_CTA_LOCAL = MG_N_HG_T * HPB;
-  static_assert(NUM_HEADS % MG_HEADS_PER_CTA_LOCAL == 0 || (MG_N_HG_T == 1 && NUM_HEADS < HPB),
-                "NUM_HEADS must fill the MG head tile, except a padded NH=8 tile");
-  constexpr int REPLICATE_H = (NUM_HEADS + MG_HEADS_PER_CTA_LOCAL - 1) / MG_HEADS_PER_CTA_LOCAL;
-  dim3 grid(cold.num_tokens * REPLICATE_H);
+  static_assert(NUM_HEADS == 0 || NUM_HEADS % MG_HEADS_PER_CTA_LOCAL == 0 ||
+                    (MG_N_HG_T == 1 && NUM_HEADS < HPB),
+                "NUM_HEADS must fill the MG head tile, except runtime-H or a padded NH<16 tile");
+  const int heads = NUM_HEADS == 0 ? cold.num_heads : NUM_HEADS;
+  const int replicate_h = (heads + MG_HEADS_PER_CTA_LOCAL - 1) / MG_HEADS_PER_CTA_LOCAL;
+  dim3 grid(cold.num_tokens * replicate_h);
   dim3 block(BLOCK_THREADS);
 
   auto kernel = sparse_mla_prefill_mg_dual_fulltile_kernel<MT, NUM_HEADS, PAGE_BLOCK_SIZE,
@@ -210,10 +216,12 @@ PrefillLaunchResult launch_prefill_mg_dual(const bf16* Q, const uint8_t* KV_cach
                                            const PrefillColdParams& cold) {
   constexpr size_t smem_bytes = SmemLayoutMG<MT, QkMode>::TOTAL;
   constexpr int MG_HEADS_PER_CTA_LOCAL = MG_N_HG_T * HPB;
-  static_assert(NUM_HEADS % MG_HEADS_PER_CTA_LOCAL == 0 || (MG_N_HG_T == 1 && NUM_HEADS < HPB),
-                "NUM_HEADS must fill the MG head tile, except a padded NH=8 tile");
-  constexpr int REPLICATE_H = (NUM_HEADS + MG_HEADS_PER_CTA_LOCAL - 1) / MG_HEADS_PER_CTA_LOCAL;
-  dim3 grid(cold.num_tokens * REPLICATE_H);
+  static_assert(NUM_HEADS == 0 || NUM_HEADS % MG_HEADS_PER_CTA_LOCAL == 0 ||
+                    (MG_N_HG_T == 1 && NUM_HEADS < HPB),
+                "NUM_HEADS must fill the MG head tile, except runtime-H or a padded NH<16 tile");
+  const int heads = NUM_HEADS == 0 ? cold.num_heads : NUM_HEADS;
+  const int replicate_h = (heads + MG_HEADS_PER_CTA_LOCAL - 1) / MG_HEADS_PER_CTA_LOCAL;
+  dim3 grid(cold.num_tokens * replicate_h);
   dim3 block(BLOCK_THREADS);
 
   auto kernel = sparse_mla_prefill_mg_dual_kernel<MT, QkMode, NUM_HEADS, PAGE_BLOCK_SIZE,
@@ -327,12 +335,20 @@ inline PrefillLaunchResult dispatch_dsv4_single(const execution::ExecutionPlan& 
                                                 const PrefillColdParams& cold) {
   return execution::visit_prefill_heads<ModelType::DSV4, 2>(num_heads, [&](auto head) {
     constexpr int H = decltype(head)::value;
-    constexpr int groups = H <= HPB ? 1 : MG_N_HG_DEFAULT;
-    if (plan.numeric == execution::NumericRoute::QkBF16PvFP8)
-      return launch_prefill_mg<ModelType::DSV4, QkComputeMode::BF16, H, 0, groups>(
+    auto launch = [&](auto groups_tag) {
+      constexpr int groups = decltype(groups_tag)::value;
+      if (plan.numeric == execution::NumericRoute::QkBF16PvFP8)
+        return launch_prefill_mg<ModelType::DSV4, QkComputeMode::BF16, H, 0, groups>(
+            Q, KV, indices, attn_sink, output, out_lse, stream, cold);
+      return launch_prefill_mg<ModelType::DSV4, QkComputeMode::FP8, H, 0, groups>(
           Q, KV, indices, attn_sink, output, out_lse, stream, cold);
-    return launch_prefill_mg<ModelType::DSV4, QkComputeMode::FP8, H, 0, groups>(
-        Q, KV, indices, attn_sink, output, out_lse, stream, cold);
+    };
+    if constexpr (H == 0) {
+      return num_heads <= HPB ? launch(std::integral_constant<int, 1>{})
+                              : launch(std::integral_constant<int, MG_N_HG_DEFAULT>{});
+    } else {
+      return launch(std::integral_constant<int, H <= HPB ? 1 : MG_N_HG_DEFAULT>{});
+    }
   });
 }
 
@@ -345,12 +361,20 @@ inline PrefillLaunchResult dispatch_dsv4_dual(const execution::ExecutionPlan& pl
   auto page = [&](auto pbs) {
     return execution::visit_prefill_heads<ModelType::DSV4, 3>(num_heads, [&](auto head) {
       constexpr int H = decltype(head)::value, P = decltype(pbs)::value;
-      constexpr int groups = H <= HPB ? 1 : MG_N_HG_DEFAULT;
-      if (plan.implementation == execution::Implementation::FullTile)
-        return launch_prefill_mg_dual_fulltile<ModelType::DSV4, H, 0, P, groups>(
+      auto launch = [&](auto groups_tag) {
+        constexpr int groups = decltype(groups_tag)::value;
+        if (plan.implementation == execution::Implementation::FullTile)
+          return launch_prefill_mg_dual_fulltile<ModelType::DSV4, H, 0, P, groups>(
+              Q, KV, indices, KV_extra, idx_extra, attn_sink, output, out_lse, stream, cold);
+        return launch_prefill_mg_dual<ModelType::DSV4, QkComputeMode::BF16, H, 0, P, groups>(
             Q, KV, indices, KV_extra, idx_extra, attn_sink, output, out_lse, stream, cold);
-      return launch_prefill_mg_dual<ModelType::DSV4, QkComputeMode::BF16, H, 0, P, groups>(
-          Q, KV, indices, KV_extra, idx_extra, attn_sink, output, out_lse, stream, cold);
+      };
+      if constexpr (H == 0) {
+        return num_heads <= HPB ? launch(std::integral_constant<int, 1>{})
+                                : launch(std::integral_constant<int, MG_N_HG_DEFAULT>{});
+      } else {
+        return launch(std::integral_constant<int, H <= HPB ? 1 : MG_N_HG_DEFAULT>{});
+      }
     });
   };
   if (cold.extra_page_block_size == 2) return page(std::integral_constant<int, 2>{});

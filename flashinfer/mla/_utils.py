@@ -1,11 +1,33 @@
 """Shared internal MLA utilities without backend dependencies."""
 
 from dataclasses import dataclass
-from typing import Optional
+import math
+from typing import List, Optional, Tuple, Union
 
 import torch
 
 from ..utils import _check_block_tables_shape
+
+
+def _normalize_optional_mla_sink(
+    sinks: Optional[Union[List[torch.Tensor], Tuple[torch.Tensor, ...], torch.Tensor]],
+    backend_name: str,
+) -> Optional[torch.Tensor]:
+    if sinks is None:
+        return None
+    if isinstance(sinks, (list, tuple)):
+        if len(sinks) != 1:
+            raise ValueError(
+                f"{backend_name} expects sinks to be a single tensor or a "
+                f"length-1 list/tuple; got len={len(sinks)}."
+            )
+        sinks = sinks[0]
+    if not isinstance(sinks, torch.Tensor):
+        raise TypeError(
+            f"{backend_name} expects sinks to be a torch.Tensor or a "
+            f"length-1 list/tuple of torch.Tensor; got {type(sinks).__name__}."
+        )
+    return sinks
 
 
 def _round_to_seq_len_bucket(x: int) -> int:
@@ -76,12 +98,76 @@ supported_mla_head_dimensions = [
 MLAHeadDimensions.__module__ = "flashinfer.mla._core"
 
 
+def _has_overlapping_strides(tensor: torch.Tensor) -> bool:
+    """Return True if a tensor view may alias multiple logical elements to one slot."""
+    if tensor.numel() <= 1:
+        return False
+    active: List[Tuple[int, int]] = []
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
+        if size <= 1:
+            continue
+        if stride <= 0:
+            return True
+        active.append((stride, size))
+    while True:
+        if len(active) <= 1:
+            return False
+        active.sort()
+        # Equal strides on two active dims always collide at offset `stride`.
+        for i in range(len(active) - 1):
+            if active[i][0] == active[i + 1][0]:
+                return True
+        # Exact coalescing: (s, n) + (s * n, m) <-> (s, n * m).
+        merged = False
+        for i in range(len(active)):
+            si, ni = active[i]
+            target = si * ni
+            for j in range(i + 1, len(active)):
+                if active[j][0] == target:
+                    active[i] = (si, ni * active[j][1])
+                    active.pop(j)
+                    merged = True
+                    break
+            if merged:
+                break
+        if merged:
+            continue
+        # Exact suffix peel: largest stride strictly exceeds max span of rest.
+        rest_span = sum((n - 1) * s for s, n in active[:-1])
+        if active[-1][0] > rest_span:
+            active.pop()
+            continue
+        # Exact prefix peel: smallest dim's span sits strictly below gcd of rest.
+        if len(active) >= 3:
+            s0, n0 = active[0]
+            rest_gcd = math.gcd(*(s for s, _ in active[1:]))
+            if (n0 - 1) * s0 < rest_gcd:
+                active.pop(0)
+                continue
+        break
+    if len(active) == 2:
+        # Exact 2D overlap criterion: delta_i * s0 == delta_j * s1 with
+        # 1 <= delta_i < n0 and 1 <= delta_j < n1 has a solution iff the
+        # minimal positive solution (s1 / gcd, s0 / gcd) fits within (n0, n1).
+        (s0, n0), (s1, n1) = active
+        g = math.gcd(s0, s1)
+        return (s1 // g) < n0 and (s0 // g) < n1
+    # Conservative fallback for irreducible >=3D layouts (suffix peel already
+    # verified active[-1][0] <= rest_span).
+    return True
+
+
 def _normalize_mla_kv_cache(kv_cache: torch.Tensor) -> torch.Tensor:
     """Expose the native KV head axis without copying caller storage."""
     if kv_cache.ndim == 3:
         return kv_cache.unsqueeze(1)
     if kv_cache.ndim != 4:
         raise ValueError(f"Expected kv_cache.ndim == 3 or 4, got {kv_cache.ndim}")
+    if kv_cache.shape[1] != 1:
+        raise ValueError(
+            "Expected MLA kv_cache to have 1 KV head (shape[1] == 1), "
+            f"got {kv_cache.shape[1]} (shape={tuple(kv_cache.shape)})"
+        )
     return kv_cache
 
 
@@ -106,6 +192,16 @@ def _check_mla_query_kv_shape(
         raise ValueError(f"Expected query.ndim == 3 or 4, got {query.ndim}")
 
     kv_cache = _normalize_mla_kv_cache(kv_cache)
+    if kv_cache.shape[2] <= 0:
+        raise ValueError(
+            "Expected MLA kv_cache to have positive page_size (shape[2] > 0), "
+            f"got {kv_cache.shape[2]} (shape={tuple(kv_cache.shape)})"
+        )
+    if kv_cache.device != query.device:
+        raise ValueError(
+            "Expected query and kv_cache to be on the same device, "
+            f"got {query.device} and {kv_cache.device}"
+        )
 
     is_deepseek_dimensions = (
         kv_lora_rank == deepseek_mla_dimensions.kv_lora_rank
