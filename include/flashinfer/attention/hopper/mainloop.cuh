@@ -73,6 +73,7 @@ struct CollectiveMainloop {
       take<0, 2>(SmemLayoutV{}), select<2, 1>(TileShape_PDV{}), _1{}));  // no mcast
 
   static constexpr bool USE_TMA_LOAD_KV = true;
+  static constexpr bool SANITIZE_PARTIAL_V = false;
   using MainloopPipeline = typename Ktraits::MainloopPipeline;
   using PipelineParams = typename MainloopPipeline::Params;
   using PipelineState = typename MainloopPipeline::PipelineState;
@@ -158,7 +159,8 @@ struct CollectiveMainloop {
                            PipelineState& smem_pipe_write_v, SharedStorage& shared_storage,
                            Scheduler& scheduler, typename Scheduler::Params const& scheduler_params,
                            typename Scheduler::WorkTileInfo& work_tile_info,
-                           BlockCoord const& block_coord, int work_idx) {
+                           BlockCoord const& block_coord, int work_idx, int begin_kv_tile_idx,
+                           int end_kv_tile_idx) {
     Tensor sQ = make_tensor(make_smem_ptr(shared_storage.smem_q.data()), SmemLayoutQ{});
     Tensor sK = make_tensor(make_smem_ptr(shared_storage.smem_k.data()), SmemLayoutK{});
     Tensor sV = make_tensor(make_smem_ptr(shared_storage.smem_v.data()), SmemLayoutV{});
@@ -190,13 +192,7 @@ struct CollectiveMainloop {
         tma_partition(mainloop_params.tma_load_V, _0{}, Layout<_1>{}, group_modes<0, 2>(sV),
                       group_modes<0, 2>(gV));  // (TMA, k), (TMA, PIPE)
 
-    int num_kv_tiles = get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
-    int kv_tile_idx = num_kv_tiles - 1;
-    int swa_begin_kv_tile_idx = 0;
-    if constexpr (LEFT_SLIDING_WINDOW) {
-      swa_begin_kv_tile_idx = get_swa_begin_kv_tile_idx<CTA_Q, CTA_KV>(mainloop_params.window_left,
-                                                                       q_tile_idx, qo_len, kv_len);
-    }
+    int kv_tile_idx = end_kv_tile_idx - 1;
 
     int lane_predicate = cute::elect_one_sync();
     if (lane_predicate) {
@@ -228,7 +224,7 @@ struct CollectiveMainloop {
 
     if (lane_predicate) {
 #pragma unroll 2
-      for (; kv_tile_idx > swa_begin_kv_tile_idx; --kv_tile_idx) {
+      for (; kv_tile_idx > begin_kv_tile_idx; --kv_tile_idx) {
         pipeline_k.producer_acquire(smem_pipe_write_k);
         copy(mainloop_params.tma_load_K.with(*pipeline_k.producer_get_barrier(smem_pipe_write_k),
                                              /*mcast_mask=*/0),

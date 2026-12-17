@@ -17,15 +17,15 @@
 namespace flashinfer {
 
 template <typename Ktraits, bool LEFT_SLIDING_WINDOW, bool CAUSAL, bool MULTIITEMSCORING,
-          typename WarpScheduler, typename AttentionVariant, typename Params,
-          typename MainloopPipeline, typename PipelineState, typename SharedStorage,
-          typename FrgTensorO, typename AttentionUpdater>
+          typename WarpScheduler, bool SANITIZE_PARTIAL_V = false, typename AttentionVariant,
+          typename Params, typename MainloopPipeline, typename PipelineState,
+          typename SharedStorage, typename FrgTensorO, typename AttentionUpdater>
 CUTLASS_DEVICE void mma_f16(
     const Params& mainloop_params, AttentionVariant& variant, MainloopPipeline pipeline_k,
     MainloopPipeline pipeline_v, PipelineState& smem_pipe_read_k, PipelineState& smem_pipe_read_v,
-    FrgTensorO& tOrO, AttentionUpdater& attention_updater, int kv_tile_idx_count,
-    int swa_begin_kv_tile_idx, int swa_end_kv_tile_idx, int thread_idx, int work_idx,
-    int q_tile_idx, SharedStorage& shared_storage, const int32_t qo_len, const int32_t kv_len,
+    FrgTensorO& tOrO, AttentionUpdater& attention_updater, int begin_kv_tile_idx,
+    int end_kv_tile_idx, int swa_end_kv_tile_idx, int thread_idx, int work_idx, int q_tile_idx,
+    SharedStorage& shared_storage, const int32_t qo_len, const int32_t kv_len,
     const int32_t qo_head_idx, const int32_t kv_head_idx, const uint32_t prefix_len,
     uint16_t* token_pos_in_items, const int num_kv_tiles_outside_items_window = 0,
     const int num_kv_tiles_prefix = 0) {
@@ -62,7 +62,7 @@ CUTLASS_DEVICE void mma_f16(
   };
 
   tiled_mma_pv.accumulate_ = GMMA::ScaleOut::Zero;
-  int kv_tile_idx = kv_tile_idx_count - 1;
+  int kv_tile_idx = end_kv_tile_idx - 1;
 
   cutlass::ConsumerToken barrier_token =
       static_cast<cutlass::BarrierStatus>(shared_storage.barrier_Q.try_wait(work_idx % 2));
@@ -175,12 +175,33 @@ CUTLASS_DEVICE void mma_f16(
   Tensor tOrP = make_tensor(convert_type<DTypeKV>(tSrS).data(),
                             convert_layout_acc_Aregs<typename Ktraits::TiledMmaPV>(tSrS.layout()));
 
+  // Sanitize tail V rows [kv_len, end_kv_tile_idx * CTA_KV) in SMEM once per work tile so
+  // uninitialized/NaN slots in a partial last page cannot produce 0.0 * NaN = NaN in P @ V.
+  // Executed strictly outside WarpScheduler::barrier_sync() so all NUM_MMA_THREADS sync safely.
+  if constexpr (SANITIZE_PARTIAL_V) {
+    if (end_kv_tile_idx * CTA_KV > kv_len) {
+      consumer_wait(pipeline_v, smem_pipe_read_v);
+      const int valid_rows = kv_len - (end_kv_tile_idx - 1) * CTA_KV;
+      Tensor sV = make_tensor(make_smem_ptr(shared_storage.smem_v.data()), SmemLayoutV{});
+      const int stage = smem_pipe_read_v.index();
+      const int tail_elems = (CTA_KV - valid_rows) * Ktraits::HEAD_DIM_VO;
+      for (int idx = thread_idx; idx < tail_elems; idx += NUM_MMA_THREADS) {
+        int r = valid_rows + idx / Ktraits::HEAD_DIM_VO;
+        int c = idx % Ktraits::HEAD_DIM_VO;
+        sV(r, c, stage) = DTypeKV(0);
+      }
+      cutlass::arch::fence_view_async_shared();
+      cutlass::arch::NamedBarrier::sync(NUM_MMA_THREADS,
+                                        static_cast<int>(NamedBarriers::kValueEmpty));
+    }
+  }
+
   constexpr int n_masking_steps = MULTIITEMSCORING ? (cute::ceil_div(CTA_Q, CTA_KV) + 1)
                                                    : (CAUSAL ? cute::ceil_div(CTA_Q, CTA_KV) : 0);
   // masking loops
   // For multi item scoring, we use this loop only to mask along the diagonal
 #pragma unroll
-  for (int masking_step = 0; masking_step < n_masking_steps && kv_tile_idx > swa_begin_kv_tile_idx;
+  for (int masking_step = 0; masking_step < n_masking_steps && kv_tile_idx > begin_kv_tile_idx;
        ++masking_step, kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
     Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_QKD{}));
     consumer_wait(pipeline_k, smem_pipe_read_k);
@@ -227,8 +248,11 @@ CUTLASS_DEVICE void mma_f16(
                tOrP);
   }
 
+  const int unmasked_stop = LEFT_SLIDING_WINDOW
+                                ? std::max(begin_kv_tile_idx, swa_end_kv_tile_idx + 1)
+                                : begin_kv_tile_idx;
 #pragma unroll 1
-  for (; kv_tile_idx > swa_end_kv_tile_idx + 1; kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
+  for (; kv_tile_idx > unmasked_stop; kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
     Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_QKD{}));
     consumer_wait(pipeline_k, smem_pipe_read_k);
     WarpScheduler::barrier_sync();
@@ -275,7 +299,7 @@ CUTLASS_DEVICE void mma_f16(
 
   if constexpr (LEFT_SLIDING_WINDOW) {
 #pragma unroll 1
-    for (; kv_tile_idx > swa_begin_kv_tile_idx; --kv_tile_idx) {
+    for (; kv_tile_idx > begin_kv_tile_idx; --kv_tile_idx) {
       Tensor tSrS = partition_fragment_C(tiled_mma_qk, select<0, 1>(TileShape_QKD{}));
       consumer_wait(pipeline_k, smem_pipe_read_k);
       WarpScheduler::barrier_sync();

@@ -14,10 +14,13 @@
  * limitations under the License.
  */
 
+#include <algorithm>
+#include <flashinfer/attention/hopper/variants.cuh>
 #include <flashinfer/attention/mask.cuh>
 #include <flashinfer/attention/scheduler.cuh>
 #include <flashinfer/layout.cuh>
 #include <flashinfer/math.cuh>
+#include <type_traits>
 
 #include "batch_prefill_sm90_config.inc"
 #include "tvm/ffi/container/array.h"
@@ -59,6 +62,17 @@ Array<int64_t> BatchPrefillWithKVCacheSM90Plan(
   ffi::CUDADeviceGuard device_guard(float_workspace_buffer.device().device_id);
   const cudaStream_t stream = get_stream(float_workspace_buffer.device());
 
+  bool allow_split_kv = false;
+  {
+    const MaskMode mask_mode = MaskMode::kNone;
+    DISPATCH_context(DTypeQ, DTypeKV, DTypeO, IdType, MASK_MODE, HEAD_DIM_QK, HEAD_DIM_VO,
+                     USE_SLIDING_WINDOW, USE_LOGITS_SOFT_CAP, AttentionVariant, RaggedParams,
+                     PagedParams, [&] {
+                       allow_split_kv = std::is_same_v<AttentionVariant, DefaultAttention<false>> ||
+                                        std::is_same_v<AttentionVariant, DefaultAttention<true>>;
+                     });
+  }
+
   cudaError_t status = PrefillSM90Plan(
       float_workspace_buffer.data_ptr(), float_workspace_size_in_bytes,
       int_workspace_buffer.data_ptr(), page_locked_int_workspace_buffer.data_ptr(),
@@ -66,7 +80,7 @@ Array<int64_t> BatchPrefillWithKVCacheSM90Plan(
       static_cast<IdType*>(kv_indptr.data_ptr()), static_cast<IdType*>(kv_len_arr.data_ptr()),
       total_num_rows, batch_size, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_vo, page_size,
       causal, enable_cuda_graph,
-      /*sizeof_dtype_o=*/2, stream);
+      /*sizeof_dtype_o=*/2, stream, window_left, allow_split_kv);
 
   TVM_FFI_ICHECK(status == cudaSuccess)
       << "PrefillSM90Plan failed with error: " << cudaGetErrorString(status);
@@ -146,6 +160,24 @@ void BatchPrefillWithRaggedKVCacheSM90Run(
             GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.work_indptr_offset);
         params.batch_indices =
             GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.batch_indices_offset);
+        params.kv_start_indices =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.kv_start_offset);
+        params.kv_end_indices =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.kv_end_offset);
+        params.partial_slot_offsets =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.partial_slot_offset);
+        params.partial_slot_strides =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.partial_slot_stride_offset);
+        params.merge_items = GetPtrFromBaseOffset<PrefillSM90MergeItem>(
+            int_buffer_ptr, plan_info.merge_items_offset);
+        params.num_merge_items_ptr =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.num_merge_items_offset);
+        params.num_merge_items = plan_info.num_merge_items;
+        params.partial_o =
+            GetPtrFromBaseOffset<float>(float_buffer_ptr, plan_info.partial_o_offset);
+        params.partial_lse =
+            GetPtrFromBaseOffset<float>(float_buffer_ptr, plan_info.partial_lse_offset);
+        params.enable_cuda_graph = plan_info.enable_cuda_graph;
 
         ADDITIONAL_PARAMS_SETTER
 
@@ -241,6 +273,8 @@ void BatchPrefillWithPagedKVCacheSM90Run(
         params.num_kv_heads = num_kv_heads;
         params.group_size = params.num_qo_heads / num_kv_heads;
         params.page_size = page_size;
+        params.num_pages =
+            static_cast<int32_t>(std::min<int64_t>(paged_k_cache.size(0), paged_v_cache.size(0)));
         params.window_left = window_left;
         params.causal = mask_mode_code == 1;
         params.qo_tile_indices =
@@ -255,6 +289,24 @@ void BatchPrefillWithPagedKVCacheSM90Run(
             GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.work_indptr_offset);
         params.batch_indices =
             GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.batch_indices_offset);
+        params.kv_start_indices =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.kv_start_offset);
+        params.kv_end_indices =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.kv_end_offset);
+        params.partial_slot_offsets =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.partial_slot_offset);
+        params.partial_slot_strides =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.partial_slot_stride_offset);
+        params.merge_items = GetPtrFromBaseOffset<PrefillSM90MergeItem>(
+            int_buffer_ptr, plan_info.merge_items_offset);
+        params.num_merge_items_ptr =
+            GetPtrFromBaseOffset<IdType>(int_buffer_ptr, plan_info.num_merge_items_offset);
+        params.num_merge_items = plan_info.num_merge_items;
+        params.partial_o =
+            GetPtrFromBaseOffset<float>(float_buffer_ptr, plan_info.partial_o_offset);
+        params.partial_lse =
+            GetPtrFromBaseOffset<float>(float_buffer_ptr, plan_info.partial_lse_offset);
+        params.enable_cuda_graph = plan_info.enable_cuda_graph;
         params.kv_indices = static_cast<IdType*>(paged_kv_indices.data_ptr());
 
         ADDITIONAL_PARAMS_SETTER

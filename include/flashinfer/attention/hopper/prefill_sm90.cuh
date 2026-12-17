@@ -15,18 +15,22 @@
 #include <cutlass/numeric_conversion.h>
 #include <cutlass/numeric_types.h>
 
+#include <algorithm>
+#include <climits>
 #include <type_traits>
 #include <vector>
 
 #include "../../cutlass_utils.cuh"
 #include "../../exception.h"
 #include "../mask.cuh"
+#include "../scheduler.cuh"
 #include "cute/tensor.hpp"
 #include "cutlass/pipeline/pipeline.hpp"
 #include "epilogue.cuh"
 #include "kernel_traits.cuh"
 #include "mainloop.cuh"
 #include "mainloop_mma.cuh"
+#include "paged_tma_mainloop.cuh"
 #include "sparse_mainloop.cuh"
 #include "tile_scheduler.cuh"
 #include "utils.cuh"
@@ -173,7 +177,19 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
         }
         int num_kv_tiles =
             collective_mainloop.get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
-        if (num_kv_tiles <= 0) {
+        int swa_begin_kv_tile_idx = 0;
+        if constexpr (LEFT_SLIDING_WINDOW) {
+          swa_begin_kv_tile_idx = get_swa_begin_kv_tile_idx<CTA_Q, CTA_KV>(
+              mainloop_params.window_left, q_tile_idx, qo_len, kv_len);
+        }
+        int kv_token_start = work_tile_info.get_kv_token_start();
+        int kv_token_end = work_tile_info.get_kv_token_end();
+        int begin_kv_tile_idx = std::max(swa_begin_kv_tile_idx, kv_token_start / int(CTA_KV));
+        int end_kv_tile_idx =
+            (kv_token_end == INT_MAX)
+                ? num_kv_tiles
+                : std::min(num_kv_tiles, cute::ceil_div(kv_token_end, int(CTA_KV)));
+        if (end_kv_tile_idx <= begin_kv_tile_idx) {
           scheduler.prefetch_next_work(scheduler_params, work_tile_info);
           scheduler.broadcast_next_work(work_tile_info);
           continue;
@@ -189,14 +205,16 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
           num_kv_tiles_prefix = cute::ceil_div(prefix_len, CTA_KV);
         }
         if constexpr (MULTIITEMSCORING) {
-          collective_mainloop.load<LEFT_SLIDING_WINDOW>(
+          collective_mainloop.template load<LEFT_SLIDING_WINDOW>(
               mainloop_params, pipeline_k, pipeline_v, smem_pipe_write_k, smem_pipe_write_v,
               shared_storage, scheduler, scheduler_params, work_tile_info, block_coord, work_idx,
-              num_kv_tiles_outside_items_window, num_kv_tiles_prefix);
+              begin_kv_tile_idx, end_kv_tile_idx, num_kv_tiles_outside_items_window,
+              num_kv_tiles_prefix);
         } else {
           collective_mainloop.template load<LEFT_SLIDING_WINDOW>(
               mainloop_params, pipeline_k, pipeline_v, smem_pipe_write_k, smem_pipe_write_v,
-              shared_storage, scheduler, scheduler_params, work_tile_info, block_coord, work_idx);
+              shared_storage, scheduler, scheduler_params, work_tile_info, block_coord, work_idx,
+              begin_kv_tile_idx, end_kv_tile_idx);
         }
         ++work_idx;
       }
@@ -242,12 +260,6 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
       }
       int num_kv_tiles =
           collective_mainloop.get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
-      if (num_kv_tiles <= 0) {  // We exit early and write 0 to gO and -inf to gLSE.
-        collective_epilogue.store_zero(epilogue_params, shared_storage,
-                                       threadIdx.x - NUM_COPY_THREADS, block_coord);
-        continue;
-      }
-
       int swa_begin_kv_tile_idx = 0;
       int swa_end_kv_tile_idx = -1;
       if constexpr (LEFT_SLIDING_WINDOW) {
@@ -255,6 +267,25 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
             mainloop_params.window_left, q_tile_idx, qo_len, kv_len);
         swa_end_kv_tile_idx = get_swa_end_kv_tile_idx<CTA_Q, CTA_KV>(mainloop_params.window_left,
                                                                      q_tile_idx, qo_len, kv_len);
+      }
+      int kv_token_start = work_tile_info.get_kv_token_start();
+      int kv_token_end = work_tile_info.get_kv_token_end();
+      int partial_slot_offset = work_tile_info.get_partial_slot_offset();
+      int partial_slot_stride = work_tile_info.get_partial_slot_stride();
+      int begin_kv_tile_idx = std::max(swa_begin_kv_tile_idx, kv_token_start / int(CTA_KV));
+      int end_kv_tile_idx = (kv_token_end == INT_MAX)
+                                ? num_kv_tiles
+                                : std::min(num_kv_tiles, cute::ceil_div(kv_token_end, int(CTA_KV)));
+      if (end_kv_tile_idx <= begin_kv_tile_idx) {  // Write 0 to O and -inf to LSE.
+        if (partial_slot_offset >= 0) {
+          collective_epilogue.store_partial_zero(epilogue_params, threadIdx.x - NUM_COPY_THREADS,
+                                                 block_coord, partial_slot_offset,
+                                                 partial_slot_stride);
+        } else {
+          collective_epilogue.store_zero(epilogue_params, shared_storage,
+                                         threadIdx.x - NUM_COPY_THREADS, block_coord);
+        }
+        continue;
       }
 
       uint32_t prefix_len = 0;
@@ -274,14 +305,21 @@ __global__ void __launch_bounds__(Ktraits::NUM_WARPS* cutlass::NumThreadsPerWarp
         num_kv_tiles_prefix = cute::ceil_div(prefix_len, CTA_KV);
       }
       mma_f16<Ktraits, /*LEFT_SLIDING_WINDOW=*/LEFT_SLIDING_WINDOW, CAUSAL, MULTIITEMSCORING,
-              CollectiveMainloop::WarpScheduler>(
+              typename CollectiveMainloop::WarpScheduler, CollectiveMainloop::SANITIZE_PARTIAL_V>(
           mainloop_params, variant, pipeline_k, pipeline_v, smem_pipe_read_k, smem_pipe_read_v,
-          tOrO, attention_updater, num_kv_tiles, swa_begin_kv_tile_idx, swa_end_kv_tile_idx,
+          tOrO, attention_updater, begin_kv_tile_idx, end_kv_tile_idx, swa_end_kv_tile_idx,
           threadIdx.x - NUM_COPY_THREADS, work_idx, q_tile_idx, shared_storage, qo_len, kv_len,
           qo_head_idx, kv_head_idx, prefix_len, token_pos_in_items,
           num_kv_tiles_outside_items_window, num_kv_tiles_prefix);
-      collective_epilogue.store(epilogue_params, tOrO, attention_updater.get_lse(), shared_storage,
-                                tiled_mma_pv, threadIdx.x - NUM_COPY_THREADS, block_coord);
+      if (partial_slot_offset >= 0) {
+        collective_epilogue.store_partial(epilogue_params, tOrO, attention_updater.get_lse(),
+                                          tiled_mma_pv, threadIdx.x - NUM_COPY_THREADS, block_coord,
+                                          partial_slot_offset, partial_slot_stride);
+      } else {
+        collective_epilogue.store(epilogue_params, tOrO, attention_updater.get_lse(),
+                                  shared_storage, tiled_mma_pv, threadIdx.x - NUM_COPY_THREADS,
+                                  block_coord);
+      }
 
       ++work_idx;
     }
@@ -351,6 +389,119 @@ cudaError_t SinglePrefillWithKVCacheKernelTraitsDispatched(Params& params, cudaS
   return cudaSuccess;
 }
 
+template <int HEAD_DIM_VO, typename DTypeO, typename IdType>
+__global__ void __launch_bounds__(128)
+    PrefillSM90MergeStatesKernel(float const* __restrict__ partial_o,
+                                 float const* __restrict__ partial_lse,
+                                 PrefillSM90MergeItem const* __restrict__ merge_items,
+                                 IdType const* __restrict__ num_merge_items_ptr,
+                                 int32_t static_num_merge_items, DTypeO* __restrict__ o_ptr,
+                                 float* __restrict__ lse_ptr, int64_t o_stride_n,
+                                 int64_t o_stride_h, int32_t num_qo_heads) {
+  static_assert(HEAD_DIM_VO % 32 == 0, "HEAD_DIM_VO must be divisible by warp size");
+  constexpr int VEC = HEAD_DIM_VO / 32;
+
+  const int32_t total_items =
+      num_merge_items_ptr ? static_cast<int32_t>(*num_merge_items_ptr) : static_num_merge_items;
+  const int lane_id = threadIdx.x & 31;
+  const int warp_in_cta = threadIdx.x >> 5;
+  const int32_t warp_global_id = static_cast<int32_t>(blockIdx.x) * 4 + warp_in_cta;
+  const int32_t num_total_warps = static_cast<int32_t>(gridDim.x) * 4;
+
+  cutlass::NumericConverter<DTypeO, float> converter;
+
+  for (int32_t item_idx = warp_global_id; item_idx < total_items; item_idx += num_total_warps) {
+    const PrefillSM90MergeItem item = merge_items[item_idx];
+    float m = -math::inf;
+    float d = 0.f;
+    float o_acc[VEC];
+#pragma unroll
+    for (int i = 0; i < VEC; ++i) {
+      o_acc[i] = 0.f;
+    }
+
+    for (int s = 0; s < item.num_splits; ++s) {
+      const int slot = item.partial_base + s;
+      const float lse_s = partial_lse[slot];
+      if (lse_s > -math::inf) {
+        float o_cur[VEC];
+        float const* src = partial_o + static_cast<size_t>(slot) * HEAD_DIM_VO + lane_id * VEC;
+        if constexpr (VEC == 4) {
+          const float4 v = *reinterpret_cast<float4 const*>(src);
+          o_cur[0] = v.x;
+          o_cur[1] = v.y;
+          o_cur[2] = v.z;
+          o_cur[3] = v.w;
+        } else if constexpr (VEC == 2) {
+          const float2 v = *reinterpret_cast<float2 const*>(src);
+          o_cur[0] = v.x;
+          o_cur[1] = v.y;
+        } else if constexpr (VEC == 8) {
+          const float4 v0 = *reinterpret_cast<float4 const*>(src);
+          const float4 v1 = *reinterpret_cast<float4 const*>(src + 4);
+          o_cur[0] = v0.x;
+          o_cur[1] = v0.y;
+          o_cur[2] = v0.z;
+          o_cur[3] = v0.w;
+          o_cur[4] = v1.x;
+          o_cur[5] = v1.y;
+          o_cur[6] = v1.z;
+          o_cur[7] = v1.w;
+        } else {
+#pragma unroll
+          for (int i = 0; i < VEC; ++i) {
+            o_cur[i] = src[i];
+          }
+        }
+
+        const float m_new = fmaxf(m, lse_s);
+        const float scale_prev = (d > 0.f) ? math::ptx_exp2(fmaxf(m - m_new, -math::inf)) : 0.f;
+        const float scale_cur = math::ptx_exp2(fmaxf(lse_s - m_new, -math::inf));
+        d = d * scale_prev + scale_cur;
+#pragma unroll
+        for (int i = 0; i < VEC; ++i) {
+          o_acc[i] = o_acc[i] * scale_prev + o_cur[i] * scale_cur;
+        }
+        m = m_new;
+      }
+    }
+
+    const float inv_d = (d > 0.f) ? __fdividef(1.f, d) : 0.f;
+    DTypeO* dst_o = o_ptr + static_cast<int64_t>(item.dst_row) * o_stride_n +
+                    static_cast<int64_t>(item.dst_head) * o_stride_h + lane_id * VEC;
+#pragma unroll
+    for (int i = 0; i < VEC; ++i) {
+      dst_o[i] = converter(o_acc[i] * inv_d);
+    }
+    if (lse_ptr != nullptr && lane_id == 0) {
+      lse_ptr[static_cast<int64_t>(item.dst_row) * num_qo_heads + item.dst_head] =
+          (d > 0.f && m > -math::inf) ? (m + math::ptx_log2(d)) : -math::inf;
+    }
+  }
+}
+
+template <int HEAD_DIM_VO, typename DTypeO, typename IdType, typename Params>
+cudaError_t LaunchPrefillSM90MergeIfNeeded(Params const& params, int multiprocessor_count,
+                                           cudaStream_t stream) {
+  if (!params.enable_cuda_graph && params.num_merge_items <= 0) {
+    return cudaSuccess;
+  }
+  const int32_t max_blocks = std::max<int32_t>(1, 2 * multiprocessor_count);
+  const uint32_t grid_x =
+      params.enable_cuda_graph
+          ? static_cast<uint32_t>(max_blocks)
+          : static_cast<uint32_t>(std::min<int64_t>(max_blocks, (params.num_merge_items + 3) / 4));
+  if (grid_x == 0) {
+    return cudaSuccess;
+  }
+  PrefillSM90MergeStatesKernel<HEAD_DIM_VO, DTypeO, IdType><<<grid_x, 128, 0, stream>>>(
+      params.partial_o, params.partial_lse, params.merge_items,
+      params.enable_cuda_graph ? params.num_merge_items_ptr : nullptr,
+      static_cast<int32_t>(params.num_merge_items), params.o_ptr, params.lse_ptr, params.o_stride_n,
+      params.o_stride_h, params.num_qo_heads);
+  return cudaGetLastError();
+}
+
 template <typename KernelTraits, bool LEFT_SLIDING_WINDOW, bool CAUSAL,
           bool SAME_SCHEDULE_FOR_ALL_HEADS, typename Params, bool MULTIITEMSCORING = false>
 cudaError_t BatchPrefillWithPagedKVCacheKernelTraitsDispatched(Params& params,
@@ -389,8 +540,11 @@ cudaError_t BatchPrefillWithPagedKVCacheKernelTraitsDispatched(Params& params,
           params.o_ptr,
           get_gmem_layout(params.nnz_qo, params.num_qo_heads, KernelTraits::HEAD_DIM_VO,
                           params.o_stride_n,
-                          params.o_stride_h),                                       // layout_O
-          params.lse_ptr, get_lse_gmem_layout(params.nnz_qo, params.num_qo_heads),  // layout_LSE
+                          params.o_stride_h),  // layout_O
+          params.lse_ptr,
+          get_lse_gmem_layout(params.nnz_qo, params.num_qo_heads),  // layout_LSE
+          params.partial_o,
+          params.partial_lse,
       });
 
   typename Scheduler::Arguments scheduler_args = {
@@ -403,7 +557,11 @@ cudaError_t BatchPrefillWithPagedKVCacheKernelTraitsDispatched(Params& params,
       params.kv_lens,
       params.batch_indices,
       cutlass::FastDivmod(params.num_qo_heads / params.num_kv_heads),
-      params.num_qo_heads};
+      params.num_qo_heads,
+      params.kv_start_indices,
+      params.kv_end_indices,
+      params.partial_slot_offsets,
+      params.partial_slot_strides};
   typename Scheduler::Params scheduler_params = Scheduler::to_underlying_arguments(scheduler_args);
 
   // Get the ptr to kernel function.
@@ -424,6 +582,84 @@ cudaError_t BatchPrefillWithPagedKVCacheKernelTraitsDispatched(Params& params,
   dim3 block_dims(ctaSize);
   void* args[] = {&mainloop_params, &epilogue_params, &scheduler_params};
   FLASHINFER_CUDA_CALL(cudaLaunchKernel(kernel, grid_dims, block_dims, args, smem_size, stream));
+  FLASHINFER_CUDA_CALL((LaunchPrefillSM90MergeIfNeeded<KernelTraits::HEAD_DIM_VO, DTypeO, IdType>(
+      params, multiprocessor_count, stream)));
+
+  return cudaSuccess;
+}
+
+template <typename KernelTraits, bool LEFT_SLIDING_WINDOW, bool CAUSAL,
+          bool SAME_SCHEDULE_FOR_ALL_HEADS, typename Params>
+cudaError_t BatchPrefillWithPagedKVCacheTmaKernelTraitsDispatched(Params& params,
+                                                                  cudaStream_t stream) {
+  using DTypeQ = typename KernelTraits::DTypeQ;
+  using DTypeKV = typename KernelTraits::DTypeKV;
+  using DTypeO = typename KernelTraits::DTypeO;
+  using IdType = typename KernelTraits::IdType;
+
+  using CollectiveMainloop =
+      PagedTmaCollectiveMainloop<typename Params::AdditionalParams, KernelTraits, CAUSAL>;
+  using CollectiveEpilogue = CollectiveEpilogue<KernelTraits>;
+  using Scheduler =
+      std::conditional_t<SAME_SCHEDULE_FOR_ALL_HEADS, BatchPrefillTileScheduler<IdType>,
+                         BatchPrefillPersistentTileScheduler<IdType>>;
+
+  typename CollectiveMainloop::Params mainloop_params = CollectiveMainloop::to_underlying_arguments(
+      {params.q_ptr,
+       get_gmem_layout(params.nnz_qo, params.num_qo_heads, KernelTraits::HEAD_DIM_QK,
+                       params.q_stride_n, params.q_stride_h),
+       params.k_ptr, params.v_ptr, params.kv_indices, params.window_left, params.k_stride_n,
+       params.k_stride_h, params.k_page_stride, params.v_stride_n, params.v_stride_h,
+       params.v_page_stride, static_cast<uint32_t>(params.page_size), params.num_kv_heads,
+       params.num_pages, params.additional_params});
+  typename CollectiveEpilogue::Params epilogue_params =
+      CollectiveEpilogue::to_underlying_arguments({
+          params.o_ptr,
+          get_gmem_layout(params.nnz_qo, params.num_qo_heads, KernelTraits::HEAD_DIM_VO,
+                          params.o_stride_n, params.o_stride_h),
+          params.lse_ptr,
+          get_lse_gmem_layout(params.nnz_qo, params.num_qo_heads),
+          params.partial_o,
+          params.partial_lse,
+      });
+
+  typename Scheduler::Arguments scheduler_args = {
+      params.work_indptr,
+      params.head_indices,
+      params.qo_tile_indices,
+      params.qo_indptr,
+      params.kv_indptr,
+      params.qo_lens,
+      params.kv_lens,
+      params.batch_indices,
+      cutlass::FastDivmod(params.num_qo_heads / params.num_kv_heads),
+      params.num_qo_heads,
+      params.kv_start_indices,
+      params.kv_end_indices,
+      params.partial_slot_offsets,
+      params.partial_slot_strides};
+  typename Scheduler::Params scheduler_params = Scheduler::to_underlying_arguments(scheduler_args);
+
+  auto kernel =
+      (void*)PrefillWithKVCacheKernel<CollectiveMainloop, CollectiveEpilogue, KernelTraits,
+                                      LEFT_SLIDING_WINDOW, CAUSAL, Scheduler,
+                                      /*MULTIITEMSCORING=*/false>;
+  int smem_size = sizeof(typename KernelTraits::SharedStorage);
+  FLASHINFER_CUDA_CALL(
+      cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+
+  int device;
+  cudaGetDevice(&device);
+  int multiprocessor_count;
+  FLASHINFER_CUDA_CALL(
+      cudaDeviceGetAttribute(&multiprocessor_count, cudaDevAttrMultiProcessorCount, device));
+  dim3 grid_dims = Scheduler::get_grid_dim(scheduler_args, multiprocessor_count);
+  static constexpr int ctaSize = KernelTraits::NUM_WARPS * 32;
+  dim3 block_dims(ctaSize);
+  void* args[] = {&mainloop_params, &epilogue_params, &scheduler_params};
+  FLASHINFER_CUDA_CALL(cudaLaunchKernel(kernel, grid_dims, block_dims, args, smem_size, stream));
+  FLASHINFER_CUDA_CALL((LaunchPrefillSM90MergeIfNeeded<KernelTraits::HEAD_DIM_VO, DTypeO, IdType>(
+      params, multiprocessor_count, stream)));
 
   return cudaSuccess;
 }
@@ -463,8 +699,11 @@ cudaError_t BatchPrefillWithRaggedKVCacheKernelTraitsDispatched(Params& params,
           params.o_ptr,
           get_gmem_layout(params.nnz_qo, params.num_qo_heads, KernelTraits::HEAD_DIM_VO,
                           params.o_stride_n,
-                          params.o_stride_h),                                       // layout_O
-          params.lse_ptr, get_lse_gmem_layout(params.nnz_qo, params.num_qo_heads),  // layout_LSE
+                          params.o_stride_h),  // layout_O
+          params.lse_ptr,
+          get_lse_gmem_layout(params.nnz_qo, params.num_qo_heads),  // layout_LSE
+          params.partial_o,
+          params.partial_lse,
       });
 
   // NOTE(Zihao): add support for kv head-major later
@@ -478,7 +717,11 @@ cudaError_t BatchPrefillWithRaggedKVCacheKernelTraitsDispatched(Params& params,
       params.kv_lens,
       params.batch_indices,
       cutlass::FastDivmod(params.num_qo_heads / params.num_kv_heads),
-      params.num_qo_heads};
+      params.num_qo_heads,
+      params.kv_start_indices,
+      params.kv_end_indices,
+      params.partial_slot_offsets,
+      params.partial_slot_strides};
   typename Scheduler::Params scheduler_params = Scheduler::to_underlying_arguments(scheduler_args);
 
   // Get the ptr to kernel function.
@@ -499,6 +742,8 @@ cudaError_t BatchPrefillWithRaggedKVCacheKernelTraitsDispatched(Params& params,
   dim3 block_dims(ctaSize);
   void* args[] = {&mainloop_params, &epilogue_params, &scheduler_params};
   FLASHINFER_CUDA_CALL(cudaLaunchKernel(kernel, grid_dims, block_dims, args, smem_size, stream));
+  FLASHINFER_CUDA_CALL((LaunchPrefillSM90MergeIfNeeded<KernelTraits::HEAD_DIM_VO, DTypeO, IdType>(
+      params, multiprocessor_count, stream)));
 
   return cudaSuccess;
 }
@@ -577,8 +822,21 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params& params, bool enable_p
   constexpr bool MULTIITEMSCORING = MASK_MODE == MaskMode::kMultiItemScoring;
   if constexpr (HEAD_DIM_QK == HEAD_DIM_VO) {
     if constexpr (HEAD_DIM_VO == 64) {
-      // NOTE(Zihao): CTA_KV not tuned for HEAD_DIM == 64, need to optimize later
-      BatchPrefillWithPagedKVCacheKernelTraitsDispatched<
+      if constexpr (!MULTIITEMSCORING && sizeof(typename Params::DTypeKV) == 2) {
+        using TmaTraits = AttentionKernelTraits</*USE_TMA_LOAD_KV=*/true, HEAD_DIM_QK, HEAD_DIM_VO,
+                                                /*CTA_Q_=*/192, /*CTA_KV_=*/128, /*NUM_STAGES_=*/2,
+                                                typename Params::DTypeQ, typename Params::DTypeKV,
+                                                typename Params::DTypeO, typename Params::IdType,
+                                                AttentionVariant>;
+        using TmaMainloop =
+            PagedTmaCollectiveMainloop<typename Params::AdditionalParams, TmaTraits, CAUSAL>;
+        if (TmaMainloop::can_use(params)) {
+          return BatchPrefillWithPagedKVCacheTmaKernelTraitsDispatched<
+              TmaTraits, LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS>(params, stream);
+        }
+      }
+      // Fallback for page_size < 8, non-power-of-2 page_size, unaligned strides, or multi-item.
+      return BatchPrefillWithPagedKVCacheKernelTraitsDispatched<
           AttentionKernelTraits</*USE_TMA_LOAD_KV=*/false, HEAD_DIM_QK, HEAD_DIM_VO,
                                 /*CTA_Q_=*/192,
                                 /*CTA_KV_=*/96,
@@ -588,7 +846,20 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params& params, bool enable_p
           LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS, Params, MULTIITEMSCORING>(
           params, stream);
     } else if constexpr (HEAD_DIM_VO == 128) {
-      BatchPrefillWithPagedKVCacheKernelTraitsDispatched<
+      if constexpr (!MULTIITEMSCORING && sizeof(typename Params::DTypeKV) == 2) {
+        using TmaTraits = AttentionKernelTraits</*USE_TMA_LOAD_KV=*/true, HEAD_DIM_QK, HEAD_DIM_VO,
+                                                /*CTA_Q_=*/128, /*CTA_KV_=*/128, /*NUM_STAGES_=*/2,
+                                                typename Params::DTypeQ, typename Params::DTypeKV,
+                                                typename Params::DTypeO, typename Params::IdType,
+                                                AttentionVariant>;
+        using TmaMainloop =
+            PagedTmaCollectiveMainloop<typename Params::AdditionalParams, TmaTraits, CAUSAL>;
+        if (TmaMainloop::can_use(params)) {
+          return BatchPrefillWithPagedKVCacheTmaKernelTraitsDispatched<
+              TmaTraits, LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS>(params, stream);
+        }
+      }
+      return BatchPrefillWithPagedKVCacheKernelTraitsDispatched<
           AttentionKernelTraits</*USE_TMA_LOAD_KV=*/false, HEAD_DIM_QK, HEAD_DIM_VO,
                                 /*CTA_Q_=*/128,
                                 /*CTA_KV_=*/96,
@@ -599,8 +870,20 @@ cudaError_t BatchPrefillWithPagedKVCacheDispatched(Params& params, bool enable_p
           params, stream);
     } else {
       // HEAD_DIM == 256;
-      // NOTE(Zihao): CTA_KV not tuned for HEAD_DIM == 256, need to optimize later
-      BatchPrefillWithPagedKVCacheKernelTraitsDispatched<
+      if constexpr (!MULTIITEMSCORING && sizeof(typename Params::DTypeKV) == 2) {
+        using TmaTraits = AttentionKernelTraits</*USE_TMA_LOAD_KV=*/true, HEAD_DIM_QK, HEAD_DIM_VO,
+                                                /*CTA_Q_=*/128, /*CTA_KV_=*/64, /*NUM_STAGES_=*/2,
+                                                typename Params::DTypeQ, typename Params::DTypeKV,
+                                                typename Params::DTypeO, typename Params::IdType,
+                                                AttentionVariant>;
+        using TmaMainloop =
+            PagedTmaCollectiveMainloop<typename Params::AdditionalParams, TmaTraits, CAUSAL>;
+        if (TmaMainloop::can_use(params)) {
+          return BatchPrefillWithPagedKVCacheTmaKernelTraitsDispatched<
+              TmaTraits, LEFT_SLIDING_WINDOW, CAUSAL, SAME_SCHEDULE_FOR_ALL_HEADS>(params, stream);
+        }
+      }
+      return BatchPrefillWithPagedKVCacheKernelTraitsDispatched<
           AttentionKernelTraits</*USE_TMA_LOAD_KV=*/false, HEAD_DIM_QK, HEAD_DIM_VO,
                                 /*CTA_Q_=*/128,
                                 /*CTA_KV_=*/32,

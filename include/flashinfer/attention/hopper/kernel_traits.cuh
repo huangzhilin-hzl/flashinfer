@@ -25,9 +25,9 @@ using namespace cute;
 template <typename MainloopPipeline, class DTypeQ, class DTypeKV, class DTypeOut, class IdType,
           int CTA_KV, class SmemLayoutQ, class SmemLayoutK, class SmemLayoutV, class SmemLayoutO>
 struct SharedStorageQKVO {
-  cute::array_aligned<DTypeQ, cute::cosize_v<SmemLayoutQ>> smem_q;
-  cute::array_aligned<DTypeKV, cute::cosize_v<SmemLayoutK>> smem_k;
-  union {
+  alignas(1024) cute::array_aligned<DTypeQ, cute::cosize_v<SmemLayoutQ>> smem_q;
+  alignas(1024) cute::array_aligned<DTypeKV, cute::cosize_v<SmemLayoutK>> smem_k;
+  alignas(1024) union {
     cute::array_aligned<DTypeKV, cute::cosize_v<SmemLayoutV>> smem_v;
     cute::array_aligned<DTypeOut, cute::cosize_v<SmemLayoutO>> smem_o;
   };
