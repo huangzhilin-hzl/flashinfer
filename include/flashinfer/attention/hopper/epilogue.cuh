@@ -129,6 +129,8 @@ struct CollectiveEpilogue {
     LayoutT const layout_O;
     float* lse_ptr;
     LayoutLseT const layout_LSE;
+    float* partial_o_ptr = nullptr;
+    float* partial_lse_ptr = nullptr;
   };
 
   // Device side kernel params
@@ -137,11 +139,15 @@ struct CollectiveEpilogue {
     LayoutT const layout_O;
     float* lse_ptr;
     LayoutLseT const layout_LSE;
+    float* partial_o_ptr;
+    float* partial_lse_ptr;
   };
 
   static Params to_underlying_arguments(Arguments const& args) {
     Tensor mO = make_tensor(make_gmem_ptr(args.O_ptr), args.layout_O);
-    return {args.O_ptr, args.layout_O, args.lse_ptr, args.layout_LSE};
+    (void)mO;
+    return {args.O_ptr,      args.layout_O,      args.lse_ptr,
+            args.layout_LSE, args.partial_o_ptr, args.partial_lse_ptr};
   }
 
   /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -205,6 +211,83 @@ struct CollectiveEpilogue {
 
   CUTLASS_DEVICE void store_tail() {
     // tma_store_wait<0>();
+  }
+
+  template <typename BlockCoord, typename FrgTensorO, typename FrgTensorLSE, typename TiledMma>
+  CUTLASS_DEVICE void store_partial(Params const& epilogue_params, FrgTensorO const& tOrO,
+                                    FrgTensorLSE const& lse, TiledMma tiled_mma, int thread_idx,
+                                    BlockCoord const& block_coord, int partial_slot_offset,
+                                    int partial_slot_stride) {
+    auto [qo_tile_idx, qo_head_idx, kv_head_idx, qo_indptr, kv_indptr, qo_len, kv_len, batch_idx] =
+        block_coord;
+    const int qo_tile_size = CTA_Q;
+    const int valid_qo_tile_size = std::min<int>(qo_len - qo_tile_idx * qo_tile_size, qo_tile_size);
+    Tensor cO = cute::make_identity_tensor(select<0, 1>(TileShape_PDV{}));
+    auto thread_mma = tiled_mma.get_thread_slice(thread_idx);
+    Tensor tOcO = thread_mma.partition_C(cO);  // ((2, 2, V), MMA_M, MMA_K)
+    static_assert(decltype(size<0, 0>(tOcO))::value == 2);
+    static_assert(decltype(size<0, 1>(tOcO))::value == 2);
+
+    constexpr int kTotalElems = decltype(size(tOrO))::value;
+    static_assert(kTotalElems % 2 == 0);
+#pragma unroll
+    for (int i = 0; i < kTotalElems; i += 2) {
+      const int row0 = get<0>(tOcO(i));
+      const int col0 = get<1>(tOcO(i));
+      const int row1 = get<0>(tOcO(i + 1));
+      const int col1 = get<1>(tOcO(i + 1));
+      if (row0 == row1 && col1 == col0 + 1 && (col0 & 1) == 0) {
+        if (row0 < valid_qo_tile_size) {
+          const size_t slot = static_cast<size_t>(partial_slot_offset + row0 * partial_slot_stride);
+          *reinterpret_cast<float2*>(epilogue_params.partial_o_ptr + slot * HEAD_DIM_VO + col0) =
+              make_float2(tOrO(i), tOrO(i + 1));
+        }
+      } else {
+        if (row0 < valid_qo_tile_size) {
+          const size_t slot0 =
+              static_cast<size_t>(partial_slot_offset + row0 * partial_slot_stride);
+          epilogue_params.partial_o_ptr[slot0 * HEAD_DIM_VO + col0] = tOrO(i);
+        }
+        if (row1 < valid_qo_tile_size) {
+          const size_t slot1 =
+              static_cast<size_t>(partial_slot_offset + row1 * partial_slot_stride);
+          epilogue_params.partial_o_ptr[slot1 * HEAD_DIM_VO + col1] = tOrO(i + 1);
+        }
+      }
+    }
+
+    Tensor tOcO_row = tOcO(make_coord(_0{}, _, _0{}), _, _0{});
+    CUTE_STATIC_ASSERT_V(size(lse) == size(tOcO_row));
+    if (get<1>(tOcO_row(_0{})) == 0) {
+#pragma unroll
+      for (int mi = 0; mi < size(lse); ++mi) {
+        const int row = get<0>(tOcO_row(mi));
+        if (row < valid_qo_tile_size) {
+          epilogue_params.partial_lse_ptr[partial_slot_offset + row * partial_slot_stride] =
+              lse(mi);
+        }
+      }
+    }
+  }
+
+  template <typename BlockCoord>
+  CUTLASS_DEVICE void store_partial_zero(Params const& epilogue_params, int thread_idx,
+                                         BlockCoord const& block_coord, int partial_slot_offset,
+                                         int partial_slot_stride) {
+    auto [qo_tile_idx, qo_head_idx, kv_head_idx, qo_indptr, kv_indptr, qo_len, kv_len, batch_idx] =
+        block_coord;
+    const int qo_tile_size = CTA_Q;
+    const int valid_qo_tile_size = std::min<int>(qo_len - qo_tile_idx * qo_tile_size, qo_tile_size);
+    const int total_elems = valid_qo_tile_size * HEAD_DIM_VO;
+    for (int idx = thread_idx; idx < total_elems; idx += NUM_MMA_THREADS) {
+      const int row = idx / HEAD_DIM_VO;
+      const int col = idx % HEAD_DIM_VO;
+      const size_t slot = static_cast<size_t>(partial_slot_offset + row * partial_slot_stride);
+      epilogue_params.partial_o_ptr[slot * HEAD_DIM_VO + col] = 0.f;
+    }
+    for (int row = thread_idx; row < valid_qo_tile_size; row += NUM_MMA_THREADS) {
+      epilogue_params.partial_lse_ptr[partial_slot_offset + row * partial_slot_stride] = -math::inf;
+    }
   }
 
   // Write 0 to output and -inf to LSE

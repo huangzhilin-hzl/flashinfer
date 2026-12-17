@@ -85,6 +85,7 @@ struct SparseCollectiveMainloop {
       SmemLayoutQ{}, select<0, 2>(TileShape_QKD{}), _1{}));  // no mcast for Q
 
   static constexpr bool USE_TMA_LOAD_KV = false;
+  static constexpr bool SANITIZE_PARTIAL_V = false;
   static constexpr int NUM_MMA_THREADS = size(typename Ktraits::TiledMmaQK{});
   // Verify NUM_PRODUCER_THREADS matches NUM_COPY_THREADS for sparse loading
   static_assert(Ktraits::NUM_PRODUCER_THREADS == NUM_COPY_THREADS,
@@ -180,8 +181,8 @@ struct SparseCollectiveMainloop {
                            PipelineState& smem_pipe_write_v, SharedStorage& shared_storage,
                            Scheduler& scheduler, typename Scheduler::Params const& scheduler_params,
                            typename Scheduler::WorkTileInfo& work_tile_info,
-                           BlockCoord const& block_coord, int work_idx,
-                           const int num_kv_tiles_outside_items_window = 0,
+                           BlockCoord const& block_coord, int work_idx, int begin_kv_tile_idx,
+                           int end_kv_tile_idx, const int num_kv_tiles_outside_items_window = 0,
                            const int num_kv_tiles_prefix = 0) {
     int thread_idx = threadIdx.x;
     int warp_idx_in_warpgroup = __shfl_sync(0xffffffff, (thread_idx / 32) % 4, 0);
@@ -204,13 +205,7 @@ struct SparseCollectiveMainloop {
         tma_partition(mainloop_params.tma_load_Q, _0{}, Layout<_1>{}, group_modes<0, 2>(sQ_x),
                       group_modes<0, 2>(gQ_x));  // (TMA), (TMA)
 
-    int num_kv_tiles = get_num_kv_tiles(mainloop_params, q_tile_idx, qo_len, kv_len);
-    int kv_tile_idx = num_kv_tiles - 1;
-    int swa_begin_kv_tile_idx = 0;
-    if constexpr (LEFT_SLIDING_WINDOW) {
-      swa_begin_kv_tile_idx = get_swa_begin_kv_tile_idx<CTA_Q, CTA_KV>(mainloop_params.window_left,
-                                                                       q_tile_idx, qo_len, kv_len);
-    }
+    int kv_tile_idx = end_kv_tile_idx - 1;
 
     constexpr int HEAD_DIM_QK = get<2>(TileShape_QKD{});
     constexpr int HEAD_DIM_VO = get<1>(TileShape_PDV{});
@@ -368,7 +363,7 @@ struct SparseCollectiveMainloop {
 
     shared_storage.barrier_O.wait((work_idx + 1) % 2);
 
-    if (kv_tile_idx == swa_begin_kv_tile_idx) {
+    if (kv_tile_idx == begin_kv_tile_idx) {
       // kv_tile_idx already prefetched above (parity=0), reuse it for V
       pipeline_v.producer_acquire(smem_pipe_write_v);
       load_kv_with_gather(tVsV, tVcV, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(), true);
@@ -398,8 +393,7 @@ struct SparseCollectiveMainloop {
 
       // load remaining k/v tiles
 #pragma unroll 2
-      for (; kv_tile_idx > swa_begin_kv_tile_idx;
-           kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
+      for (; kv_tile_idx > begin_kv_tile_idx; kv_tile_idx = kv_tile_idx_decrement(kv_tile_idx)) {
         // parity points to current kv_tile_idx's offset
         // Prefetch next K tile into the other buffer
         int kv_tile_k = kv_tile_idx_decrement(kv_tile_idx);
@@ -422,11 +416,11 @@ struct SparseCollectiveMainloop {
       }
       scheduler.prefetch_next_work(scheduler_params, work_tile_info);
 
-      // load first v tile (tile 0)
+      // load final v tile (at kv_tile_idx == begin_kv_tile_idx)
       {
-        prefetch_kv_offset(0, false);
+        prefetch_kv_offset(kv_tile_idx, false);
         pipeline_v.producer_acquire(smem_pipe_write_v);
-        load_kv_with_gather(tVsV, tVcV, V_ptr_base, 0, smem_pipe_write_v.index(), false);
+        load_kv_with_gather(tVsV, tVcV, V_ptr_base, kv_tile_idx, smem_pipe_write_v.index(), false);
         pipeline_v.producer_commit(smem_pipe_write_v, cutlass::arch::cpasync_barrier_arrive);
         ++smem_pipe_write_v;
       }

@@ -6388,8 +6388,16 @@ class BatchPrefillWithPagedKVCacheWrapper:
                 ev.synchronize()
             pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
             self._pin_memory_int_workspace_buffer = pin_buf
+            float_buf_for_plan = (
+                self._float_workspace_buffer[:0]
+                if (
+                    self._backend == "fa3"
+                    and (disable_split_kv or prefix_len_ptr is not None)
+                )
+                else self._float_workspace_buffer
+            )
             args = [
-                self._float_workspace_buffer,
+                float_buf_for_plan,
                 self._int_workspace_buffer,
                 pin_buf,
                 qo_indptr_host,
@@ -9466,8 +9474,16 @@ class BatchPrefillWithRaggedKVCacheWrapper:
             pin_buf = self._pin_memory_int_workspace_buffers[buf_idx]
             self._pin_memory_int_workspace_buffer = pin_buf
 
+            float_buf_for_plan = (
+                self._float_workspace_buffer[:0]
+                if (
+                    self._backend == "fa3"
+                    and (disable_split_kv or prefix_len_ptr is not None)
+                )
+                else self._float_workspace_buffer
+            )
             args = [
-                self._float_workspace_buffer,
+                float_buf_for_plan,
                 self._int_workspace_buffer,
                 pin_buf,
                 qo_indptr_host,

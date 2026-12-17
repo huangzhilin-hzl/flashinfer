@@ -1,6 +1,7 @@
 #pragma once
 #include <flashinfer/attention/hopper/attention_updater.cuh>
 #include <flashinfer/attention/hopper/variant_helper.cuh>
+#include <flashinfer/attention/scheduler.cuh>
 #include <flashinfer/math.cuh>
 #include <flashinfer/layout.cuh>
 #include <flashinfer/cutlass_utils.cuh>
@@ -43,6 +44,14 @@ struct RaggedParams {
   IdType* head_indices;
   IdType* work_indptr;
   IdType* batch_indices;
+  IdType* kv_start_indices = nullptr;
+  IdType* kv_end_indices = nullptr;
+  IdType* partial_slot_offsets = nullptr;
+  IdType* partial_slot_strides = nullptr;
+  PrefillSM90MergeItem* merge_items = nullptr;
+  IdType* num_merge_items_ptr = nullptr;
+  float* partial_o = nullptr;
+  float* partial_lse = nullptr;
 
   struct AdditionalParams {
     {{ additional_params_decl }}
@@ -58,6 +67,7 @@ struct RaggedParams {
   int64_t o_stride_h;
   int64_t nnz_qo;
   int64_t nnz_kv;
+  int64_t num_merge_items = 0;
 
   int head_dim;
   int num_qo_heads;
@@ -66,6 +76,7 @@ struct RaggedParams {
   int window_left;
 
   bool causal;
+  bool enable_cuda_graph = false;
 };
 
 struct PagedParams {
@@ -89,6 +100,14 @@ struct PagedParams {
   IdType* head_indices;
   IdType* work_indptr;
   IdType* batch_indices;
+  IdType* kv_start_indices = nullptr;
+  IdType* kv_end_indices = nullptr;
+  IdType* partial_slot_offsets = nullptr;
+  IdType* partial_slot_strides = nullptr;
+  PrefillSM90MergeItem* merge_items = nullptr;
+  IdType* num_merge_items_ptr = nullptr;
+  float* partial_o = nullptr;
+  float* partial_lse = nullptr;
 
   struct AdditionalParams {
     {{ additional_params_decl }}
@@ -108,15 +127,18 @@ struct PagedParams {
   // This is paged_k_cache.stride(0), not the layout stride
   int64_t k_page_stride;  // Stride between pages for K
   int64_t v_page_stride;  // Stride between pages for V
+  int64_t num_merge_items = 0;
 
   int head_dim;
   int num_qo_heads;
   int num_kv_heads;
   int group_size;
   int page_size;
+  int32_t num_pages = 0;
   int window_left;
 
   bool causal;
+  bool enable_cuda_graph = false;
 };
 
 {{ variant_decl }}
