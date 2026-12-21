@@ -1,0 +1,22 @@
+flashinfer/autotuner/autotuner.py
+  h_65d95dfcbf63bf 45,1715-1725,2429-2432,3910,4079-4091,4093-4110,4112-4125,4127-4131,4133-4134,4136-4149,4151-4156,4159-4172,4174,4176,4178-4183,4185-4187,4189-4191,4193-4194,4196-4197,4199-4238,4240-4281,4283-4285,4288-4315,4318-4321,4323-4335,4337-4338,4341,4675-4676,4834,4973-4990,5072-5084,5425,5428-5495,5908-5938
+flashinfer/jit/env.py
+  h_65d95dfcbf63bf 456-475,481-484,487-490,492-494,496-500
+tests/autotuner/test_timer_preparation.py
+  h_65d95dfcbf63bf 11,122-1006
+tests/cpu/jit/test_jit_env_source_checkout.py
+  h_65d95dfcbf63bf 1-91
+tests/gemm/test_mm_bf16_cute_dsl_cache.py
+  h_65d95dfcbf63bf 98,117-118,178,183-185,193,473,649
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "c3bcb3eeebbe4817388b8ace9e05c7e3cce28190",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
