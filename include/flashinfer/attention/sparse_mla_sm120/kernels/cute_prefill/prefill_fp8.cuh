@@ -5,6 +5,7 @@
 #include <cutlass/pipeline/sm90_pipeline.hpp>
 
 #include "../../arch/barrier.cuh"
+#include "../../common/lse.cuh"
 #include "common.cuh"
 namespace flashinfer::sparse_mla_sm120::cute_prefill::integrated {
 // CTA: one query token, up to 32 heads, 64 sparse candidates/tile, 512 features.
@@ -46,8 +47,8 @@ using MicroTransposed =
 // Both use the same 64-candidate load tile and shared-memory allocation.
 // The softmax reduction spans 64 candidates regardless of PQuantGroup;
 // quantization-group size alone does not determine FP32 reduction order.
-// Host validation accepts H=8/16/32/64. FullHeadTiles is selected for H%32==0;
-// the remaining cases contain only whole eight-head PV warps.
+// Host validation accepts 1 <= H <= 128. FullHeadTiles is selected for
+// H % 32 == 0; partial head tiles guard per-head reads/writes in the epilogue.
 template <bool Mega, int PQuantGroup = 32, bool FullHeadTiles = false, bool Inline = true,
           ScaleMode Scale = ScaleMode::Ue8m0G32>
 __global__ __launch_bounds__(384, 1) void prefill(Params p) {
@@ -690,8 +691,8 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
         }
       }
     }
-    // Supported head counts are multiples of eight. All pipeline/barrier
-    // participation is complete; each PV warp now owns eight valid heads or none.
+    // All pipeline/barrier participation is complete; skip warps with no valid
+    // heads, and guard per-head reads/writes when heads is not a multiple of 8.
     if constexpr (!FullHeadTiles) {
       if (h0 >= p.heads) return;
     }
@@ -701,28 +702,23 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
     // The sink contributes to the softmax denominator but has no value vector.
     // Write LSE in the caller's units; an empty row without a sink gets -infinity
     // and zero output. Normalize at the BF16 context rounding boundary.
-    float denominator = row_l;
-    float out_factor = 1.f;
-    float sink = p.sink ? p.sink[h0 + own_head] * LOG2E : -INFINITY;
-    if (sink == INFINITY) {
-      out_factor = 0.f;
-      denominator = 1.f;
-      if ((lane % 4) == 0) p.lse[size_t(token) * p.lse_stride + h0 + own_head] = INFINITY;
-    } else if (sink != -INFINITY) {
-      float shift = fmaxf(row_m, sink);
-      out_factor = isfinite(row_m) ? exp2f(row_m - shift) : 0.f;
-      denominator = row_l * out_factor + exp2f(sink - shift);
-      if ((lane % 4) == 0)
-        p.lse[size_t(token) * p.lse_stride + h0 + own_head] =
-            (shift + log2f(denominator)) * p.lse_scale;
-    } else if ((lane % 4) == 0) {
+    const bool valid_own_head = FullHeadTiles || (h0 + own_head < p.heads);
+    const bool has_sink = (p.sink != nullptr) && valid_own_head;
+    const float sink_raw = has_sink ? p.sink[h0 + own_head] : -INFINITY;
+    float norm = 0.f;
+    if (has_sink) {
+      norm = flashinfer::sparse_mla_sm120::sink_inv_denom_from_raw(row_m, row_l, sink_raw);
+    } else if (row_l > 0.f) {
+      norm = 1.f / row_l;
+    }
+    if ((lane % 4) == 0 && valid_own_head) {
       p.lse[size_t(token) * p.lse_stride + h0 + own_head] =
-          row_l > 0.f ? (row_m + log2f(row_l)) * p.lse_scale : -INFINITY;
+          flashinfer::sparse_mla_sm120::merge_sink_and_scale_output_lse(row_m, row_l, sink_raw,
+                                                                        has_sink, p.lse_scale);
     }
     // Mega=false writes BF16 context. Mega=true applies inverse RoPE to the
     // normalized BF16 context, then emits FP8 output and one scale per 32 features.
-    // Whole inactive PV warps have exited; output stores need no head predicates.
-    float norm = denominator > 0.f ? out_factor / denominator : 0.f;
+    // Keep all warp shuffles unconditional; gate only global memory writes when !FullHeadTiles.
     float norm0 = __shfl_sync(0xffffffff, norm, (lane % 4) * 8);
     float norm1 = __shfl_sync(0xffffffff, norm, (lane % 4) * 8 + 4);
 #pragma unroll
@@ -740,7 +736,8 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
             vals[m * 4 + v] = mega_rotate<false>(x, y, d, cs, true);
           } else {
             int h = h0 + get<1>(coord);
-            p.bf16_output[(size_t(token) * p.heads + h) * 512 + d] = to_bf16(x);
+            if (FullHeadTiles || h < p.heads)
+              p.bf16_output[(size_t(token) * p.heads + h) * 512 + d] = to_bf16(x);
           }
         }
       }
@@ -760,9 +757,11 @@ __global__ __launch_bounds__(384, 1) void prefill(Params p) {
             int m = j / 2, v = (j % 2) * 2 + head_col;
             auto coord = tOcO(v, group * 2 + m, 0);
             int d = get<0>(coord), h = h0 + get<1>(coord);
-            size_t offset = (size_t(token) * p.heads + h) * 512 + d;
-            p.output[offset] = quantize_e4m3_byte(vals[j * 2 + head_col] * inv);
-            if ((d % 32) == 0) p.scales[offset / 32] = bits >> 23;
+            if (FullHeadTiles || h < p.heads) {
+              size_t offset = (size_t(token) * p.heads + h) * 512 + d;
+              p.output[offset] = quantize_e4m3_byte(vals[j * 2 + head_col] * inv);
+              if ((d % 32) == 0) p.scales[offset / 32] = bits >> 23;
+            }
           }
         }
       }

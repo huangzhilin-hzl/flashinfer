@@ -1413,9 +1413,14 @@ def _trtllm_batch_decode_sparse_mla_dsv4_sm120(
                 f"backend='cake' SM120 DSv4 NVFP4 sparse MLA supports {cake_heads} "
                 f"query heads, got {num_heads}"
             )
-    elif num_heads not in (8, 16, 32, 64, 128):
+    elif kv_cache_format == "nvfp4" and num_heads not in (8, 16, 32, 64, 128):
         raise ValueError(
-            "Expected 8, 16, 32, 64, or 128 query heads for SM120 DSv4 "
+            "Expected 16, 32, 64, or 128 query heads for SM120 DSv4 "
+            f"NVFP4 sparse MLA, got {num_heads}"
+        )
+    elif not (1 <= num_heads <= 128):
+        raise ValueError(
+            "Expected 1 <= num_heads <= 128 query heads for SM120 DSv4 "
             f"sparse MLA, got {num_heads}"
         )
     if swa_topk_lens is None:
@@ -2300,8 +2305,12 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         or 64. ``"fp8_dsv41_fp4_ca"`` is the mixed DeepSeek-V4.1 form: the main
         (SWA) cache keeps the 528-byte FP8 ABI while the compressed cache holds
         288-byte V41_FP4 rows (256B E2M1 + 32B E4M3-G16 scales), upconverted to
-        FP8 at gather time by the SM120 kernels. Both V4.1 forms support
-        dual-cache prefill for 8/16/32/64 heads. V4.1 uses independent positive
+        FP8 at gather time by the SM120 kernels. Pure-FP8 V4.1
+        (``"fp8_dsv41"``, ``"fp8_dsv41_inline"``) supports single- and
+        dual-cache prefill for ``1 <= num_heads <= 128``, while mixed
+        ``"fp8_dsv41_fp4_ca"`` / ``"fp8_dsv41_inline_fp4_ca"`` supports
+        dual-cache prefill for ``1 <= num_heads <= 128`` (both FP8 and
+        full-BF16 compute precision). V4.1 uses independent positive
         runtime page sizes for main and extra caches, including 256/64 and
         61/53 layouts; page strides may include padding.
         FP4 upconversion is lossy relative to direct cache dequantization.

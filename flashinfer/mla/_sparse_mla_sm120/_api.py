@@ -41,9 +41,10 @@ phase/CPB results. Profiles select independent token buckets or exact refined
 entries. Actual metadata legality takes precedence over the selected phase.
 Explicit DSV4.1 FP8/BF16 without a matching profile uses decode CPB=1.
 
-Ordinary FP8 prefill requires whole 64-wide index tiles and family-specific
-heads; DOTS3_SWA additionally requires topk >= 513. Full-BF16 DSV4.1 prefill
-supports runtime H=1..128 and positive ragged topk. DSV4 NVFP4
+Ordinary FP8 prefill requires whole 64-wide index tiles and supports runtime
+H=1..128 (with dedicated specializations for powers of two); DOTS3_SWA
+additionally requires topk >= 513. Full-BF16 DSV4.1 prefill supports runtime
+H=1..128 and positive ragged topk. DSV4 NVFP4
 has a separately keyed envelope. The public config query and the dispatch
 envelope membership probes are pure-Python coarse pre-filters over
 family-level static tables: they neither compile nor initialize CUDA (usable
@@ -889,7 +890,7 @@ class _SparseMLAPagedAttentionRunner:
     compute_precision : {"default", "fp8", "bf16", "nvfp4"}
         Fixed for this Wrapper. Default retains the legacy family/shape hybrid
         and DSV4 NVFP4 cache routes. Explicit DSV4.1 FP8 uses decode where eligible
-        (T<=64, H=1..128), otherwise the existing FP8 prefill (H=8/16/32/64,
+        (T<=64, H=1..128), otherwise FP8 prefill (H=1..128,
         main topk multiple of 64). Without a matching DSV4.1 profile the
         explicit-precision decode-first policy uses CPB=1, isolated from legacy
         calibration; DSV4.1 default precision instead uses the C++ CPB heuristic
