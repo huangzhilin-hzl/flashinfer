@@ -17,6 +17,7 @@ from flashinfer.autotuner import TunableRunner, is_in_profile_measurement
 from flashinfer.jit import gen_trtllm_gen_fmha_module, setup_cubin_loader
 from flashinfer.utils import (
     _check_block_tables_shape,
+    _check_trtllm_gen_sink_aliasing,
     _get_trtllm_gen_multi_ctas_kv_counter_buffer,
     _get_trtllm_gen_workspace_counter_buffer,
     check_shape_dtype_device,
@@ -496,6 +497,7 @@ def _validate_trtllm_gen_functional_inputs(
                 f"trtllm-gen backend, got shape={tuple(lse.shape)} and "
                 f"strides={tuple(lse.stride())}."
             )
+    _check_trtllm_gen_sink_aliasing(sink, out=out, lse=lse)
 
     bmm1_scale = _validate_trtllm_gen_tensor_scale("bmm1_scale", bmm1_scale, device)
     bmm2_scale = _validate_trtllm_gen_tensor_scale("bmm2_scale", bmm2_scale, device)
@@ -998,6 +1000,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                 self.device,
                 "sinks",
             )
+            _check_trtllm_gen_sink_aliasing(sinks, out=out, lse=lse)
             if not sinks.is_contiguous():
                 sinks = sinks.contiguous()
 
@@ -1289,8 +1292,27 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
 
         query_flat = query.flatten(0, 1) if cum_seq_lens_q is None else query
 
-        padded_heads = _trtllm_gen_sparse_mla_padded_heads(
-            num_qo_heads, self._sparse_mla_top_k
+        usable_workspace_bytes = (
+            _trtllm_gen_usable_workspace_bytes(self._workspace_buffer)
+            if self._sparse_mla_top_k > 0 and 64 < num_qo_heads < 128
+            else None
+        )
+        padded_heads = _resolve_trtllm_gen_sparse_mla_padded_heads(
+            num_qo_heads,
+            self._sparse_mla_top_k,
+            usable_workspace_bytes=usable_workspace_bytes,
+            batch_size=batch_size,
+            q_len=max_q_len,
+            num_tokens=query_flat.size(0),
+            kv_lora_rank=self._kv_lora_rank,
+            qk_rope_head_dim=self._qk_rope_head_dim,
+            page_size=self._page_size,
+            max_seq_len=self._max_seq_len,
+            sm_count=self._sm_count,
+            lse_requested=lse is not None,
+            q_dtype=query.dtype,
+            kv_dtype=self.kv_cache.dtype,
+            out_dtype=out.dtype,
         )
         needs_head_pad = padded_heads != num_qo_heads
         # Native TMA output descriptors and split-KV reduction assume packed,
@@ -1343,12 +1365,32 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                     self._multi_ctas_kv_counter_buffer = counter_buffer
 
         if needs_head_pad:
-            query_exec = torch.zeros(
-                (query_flat.size(0), padded_heads, query_flat.size(2)),
-                dtype=query_flat.dtype,
-                device=query_flat.device,
+            use_vec16_pad = (
+                query_flat.device.type == "cuda"
+                and query_flat.is_contiguous()
+                and query_flat.data_ptr() % 16 == 0
+                and (query_flat.size(2) * query_flat.element_size()) % 16 == 0
             )
-            query_exec[:, :num_qo_heads, :].copy_(query_flat)
+            if use_vec16_pad:
+                query_exec = torch.empty(
+                    (query_flat.size(0), padded_heads, query_flat.size(2)),
+                    dtype=query_flat.dtype,
+                    device=query_flat.device,
+                )
+                if query_exec.data_ptr() % 16 == 0:
+                    get_trtllm_gen_fmha_module()._mla_pad_query_heads(
+                        query_flat, query_exec, self._enable_pdl
+                    )
+                else:
+                    query_exec.zero_()
+                    query_exec[:, :num_qo_heads, :].copy_(query_flat)
+            else:
+                query_exec = torch.zeros(
+                    (query_flat.size(0), padded_heads, query_flat.size(2)),
+                    dtype=query_flat.dtype,
+                    device=query_flat.device,
+                )
+                query_exec[:, :num_qo_heads, :].copy_(query_flat)
             lse_exec = (
                 torch.empty(
                     (lse.size(0), padded_heads),
@@ -1404,7 +1446,22 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             sparse_mla_top_k_lens=sparse_mla_top_k_lens,
         )
         if needs_out_staging:
-            out.copy_(out_exec[..., :num_qo_heads, :])
+            use_vec16_unpad = (
+                needs_head_pad
+                and out.device.type == "cuda"
+                and out.is_contiguous()
+                and out.data_ptr() % 16 == 0
+                and out_exec.data_ptr() % 16 == 0
+                and (out.size(-1) * out.element_size()) % 16 == 0
+            )
+            if use_vec16_unpad:
+                get_trtllm_gen_fmha_module()._mla_unpad_output_heads(
+                    out_exec.reshape(query_flat.size(0), padded_heads, out.size(-1)),
+                    out.reshape(query_flat.size(0), num_qo_heads, out.size(-1)),
+                    self._enable_pdl,
+                )
+            else:
+                out.copy_(out_exec[..., :num_qo_heads, :])
         if needs_head_pad and lse is not None and lse_exec is not None:
             lse.copy_(lse_exec[:, :num_qo_heads])
         return out
@@ -1499,27 +1556,28 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         query = inputs[0]
         if query.ndim != 4:
             return True
-        padded_heads = _trtllm_gen_sparse_mla_padded_heads(
-            query.size(2), self._sparse_mla_top_k
-        )
         usable_workspace_bytes = _trtllm_gen_usable_workspace_bytes(
             self._workspace_buffer
         )
         out_dtype = inputs[3].dtype if len(inputs) >= 4 else torch.bfloat16
-        required_workspace_bytes = _trtllm_gen_mla_required_workspace_bytes(
-            batch_size=batch_size,
-            q_len=query.size(1),
-            padded_heads=padded_heads,
-            kv_lora_rank=self._kv_lora_rank,
-            qk_rope_head_dim=self._qk_rope_head_dim,
-            page_size=self._page_size,
-            max_seq_len=self._max_seq_len,
-            sparse_mla_top_k=self._sparse_mla_top_k,
-            sm_count=self._sm_count,
-            lse_requested=self._writes_lse(),
-            q_dtype=query.dtype,
-            kv_dtype=self.kv_cache.dtype,
-            out_dtype=out_dtype,
+        _, required_workspace_bytes = (
+            _resolve_trtllm_gen_sparse_mla_padded_heads_with_bytes(
+                query.size(2),
+                self._sparse_mla_top_k,
+                usable_workspace_bytes=usable_workspace_bytes,
+                batch_size=batch_size,
+                q_len=query.size(1),
+                num_tokens=batch_size * query.size(1),
+                kv_lora_rank=self._kv_lora_rank,
+                qk_rope_head_dim=self._qk_rope_head_dim,
+                page_size=self._page_size,
+                max_seq_len=self._max_seq_len,
+                sm_count=self._sm_count,
+                lse_requested=self._writes_lse(),
+                q_dtype=query.dtype,
+                kv_dtype=self.kv_cache.dtype,
+                out_dtype=out_dtype,
+            )
         )
         return required_workspace_bytes <= usable_workspace_bytes
 
@@ -1653,18 +1711,215 @@ def _check_trtllm_gen_mla_shape(
     return kv_cache
 
 
-def _trtllm_gen_sparse_mla_padded_heads(num_heads_q: int, sparse_mla_top_k: int) -> int:
-    """Return the native head count for TRTLLM-GEN sparse MLA execution.
+def _trtllm_gen_sparse_mla_min_padded_heads(
+    num_heads_q: int, sparse_mla_top_k: int
+) -> int:
+    """Minimum execution head width used by the sparse MLA padding policy."""
+    if sparse_mla_top_k <= 0 or not (64 < num_heads_q < 128):
+        return num_heads_q
+    if num_heads_q % 8 == 0:
+        return num_heads_q
+    return 96 if num_heads_q <= 96 else 128
 
-    Multiples of 8 in (64, 128) — including 96 (3 x Q32), 80/112 (5/7 x Q16),
-    and 72/88/104/120 (9..15 x Q8) — execute natively via multi-tile SwapsMmaAb
-    with zero head padding. Non-multiples of 8 in (64, 128) pad to the next
-    multiple of 32 (96 for 65..95, 128 for 97..127) because the smallest shipped
-    SwapsMmaAb tileSizeQ is 8 and partial tail head CTAs are not supported.
+
+def _trtllm_gen_sparse_mla_padded_heads(
+    num_heads_q: int,
+    sparse_mla_top_k: int,
+    *,
+    num_tokens: int = 1,
+    sm_count: int = 0,
+    qk_rope_head_dim: int = 64,
+    q_dtype: torch.dtype = torch.bfloat16,
+    max_seq_len: int = 0,
+) -> int:
+    """Return the preferred native head count for TRTLLM-GEN sparse MLA execution.
+
+    Python performance heuristic for ``64 < num_heads_q < 128`` on SM100/103/107:
+    - Once ``num_tokens * threshold_mul > sm_count``, pad to 128
+      (``KeepsMmaAb Q64`` / ``2CTA Q64``) to avoid 1CTA multi-tile ``SwapsMmaAb``
+      KV re-read and full-V512 occupancy penalties. ``threshold_mul`` is ``16``
+      for general shapes (matching the single-token 2CTA batch crossover) and
+      ``max(16, min(48, 6 * ceil(effective_kv / 256)))`` for BF16
+      ``qk_rope_head_dim == 0`` with ``effective_kv > 512`` (matching the native
+      ``3 x Q32`` split-V to full-V512 transition).
+    - Below that threshold (or when ``sm_count`` is unknown), ``H == 96`` runs
+      zero-copy ``3 x Q32``, ``65..95`` pads to 96 (``3 x Q32``), and ``97..127``
+      pads to 128 (``2 x Q64``).
     """
-    if sparse_mla_top_k > 0 and 64 < num_heads_q < 128 and (num_heads_q % 8) != 0:
-        return ((num_heads_q + 31) // 32) * 32
-    return num_heads_q
+    if sparse_mla_top_k <= 0 or not (64 < num_heads_q < 128):
+        return num_heads_q
+    effective_kv = (
+        min(max_seq_len, sparse_mla_top_k) if max_seq_len > 0 else sparse_mla_top_k
+    )
+    if q_dtype == torch.bfloat16 and qk_rope_head_dim == 0 and effective_kv > 512:
+        max_kv_splits = (effective_kv + 255) // 256
+        threshold_mul = max(16, min(48, 6 * max_kv_splits))
+    else:
+        threshold_mul = 16
+    if sm_count > 0 and num_tokens * threshold_mul > sm_count:
+        return 128
+    return 96 if num_heads_q <= 96 else 128
+
+
+_TRTLLM_GEN_SPARSE_MLA_SCRATCH_UPPER_PER_SM = 64 * 8 + 64 * 512 * 2
+
+
+def _resolve_trtllm_gen_sparse_mla_padded_heads_with_bytes(
+    num_heads_q: int,
+    sparse_mla_top_k: int,
+    *,
+    usable_workspace_bytes: Optional[int] = None,
+    batch_size: int = 1,
+    q_len: int = 1,
+    num_tokens: Optional[int] = None,
+    kv_lora_rank: int = 512,
+    qk_rope_head_dim: int = 64,
+    page_size: int = 32,
+    max_seq_len: int = 0,
+    sm_count: int = 0,
+    lse_requested: bool = False,
+    q_dtype: torch.dtype = torch.bfloat16,
+    kv_dtype: torch.dtype = torch.bfloat16,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> tuple[int, int]:
+    """Resolve native head width and required (or conservative upper-bound) workspace bytes.
+
+    Uses an O(1) upper-bound fast path when a comfortably sized workspace
+    unconditionally accommodates the preferred sparse-MLA width, and falls back
+    to narrower widths (96, then ``num_heads_q`` if divisible by 8) when tight
+    workspaces fit a narrower width but not the wider promotion.
+    """
+    resolved_tokens = batch_size * q_len if num_tokens is None else num_tokens
+    preferred = _trtllm_gen_sparse_mla_padded_heads(
+        num_heads_q,
+        sparse_mla_top_k,
+        num_tokens=resolved_tokens,
+        sm_count=sm_count,
+        qk_rope_head_dim=qk_rope_head_dim,
+        q_dtype=q_dtype,
+        max_seq_len=max_seq_len,
+    )
+    if (
+        usable_workspace_bytes is None
+        or sparse_mla_top_k <= 0
+        or not (64 < num_heads_q < 128)
+    ):
+        required = _trtllm_gen_mla_required_workspace_bytes(
+            batch_size=batch_size,
+            q_len=q_len,
+            padded_heads=preferred,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            page_size=page_size,
+            max_seq_len=max_seq_len,
+            sparse_mla_top_k=sparse_mla_top_k,
+            sm_count=sm_count,
+            lse_requested=lse_requested,
+            q_dtype=q_dtype,
+            kv_dtype=kv_dtype,
+            out_dtype=out_dtype,
+        )
+        return preferred, required
+
+    # Fast path: sparse MLA scratch is bounded above by 66048 * sm_count bytes
+    # (0 when batch_size * q_len > sm_count); if the workspace exceeds the upper
+    # bound for ``preferred``, avoid simulating multi-pass split-KV selection.
+    if kv_lora_rank <= 512:
+        lse_upper = (
+            _trtllm_gen_mla_lse_workspace_bytes(batch_size, preferred, q_len)
+            if lse_requested
+            else 0
+        )
+        scratch_upper = (
+            0
+            if (sm_count <= 0 or max_seq_len <= 0 or batch_size * q_len > sm_count)
+            else _TRTLLM_GEN_SPARSE_MLA_SCRATCH_UPPER_PER_SM * sm_count
+        )
+        upper_bound = lse_upper + scratch_upper
+        if usable_workspace_bytes >= upper_bound:
+            return preferred, upper_bound
+
+    candidates = [preferred]
+    if preferred == 128 and num_heads_q <= 96:
+        candidates.append(96)
+    min_heads = _trtllm_gen_sparse_mla_min_padded_heads(num_heads_q, sparse_mla_top_k)
+    if min_heads not in candidates:
+        candidates.append(min_heads)
+
+    last_required = 0
+    for cand in candidates:
+        last_required = _trtllm_gen_mla_required_workspace_bytes(
+            batch_size=batch_size,
+            q_len=q_len,
+            padded_heads=cand,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            page_size=page_size,
+            max_seq_len=max_seq_len,
+            sparse_mla_top_k=sparse_mla_top_k,
+            sm_count=sm_count,
+            lse_requested=lse_requested,
+            q_dtype=q_dtype,
+            kv_dtype=kv_dtype,
+            out_dtype=out_dtype,
+        )
+        if last_required <= usable_workspace_bytes:
+            return cand, last_required
+    return candidates[-1], last_required
+
+
+def _resolve_trtllm_gen_sparse_mla_padded_heads(
+    num_heads_q: int,
+    sparse_mla_top_k: int,
+    *,
+    usable_workspace_bytes: Optional[int] = None,
+    batch_size: int = 1,
+    q_len: int = 1,
+    num_tokens: Optional[int] = None,
+    kv_lora_rank: int = 512,
+    qk_rope_head_dim: int = 64,
+    page_size: int = 32,
+    max_seq_len: int = 0,
+    sm_count: int = 0,
+    lse_requested: bool = False,
+    q_dtype: torch.dtype = torch.bfloat16,
+    kv_dtype: torch.dtype = torch.bfloat16,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> int:
+    """Resolve native sparse-MLA head width while preserving workspace feasibility."""
+    if (
+        usable_workspace_bytes is None
+        or sparse_mla_top_k <= 0
+        or not (64 < num_heads_q < 128)
+    ):
+        resolved_tokens = batch_size * q_len if num_tokens is None else num_tokens
+        return _trtllm_gen_sparse_mla_padded_heads(
+            num_heads_q,
+            sparse_mla_top_k,
+            num_tokens=resolved_tokens,
+            sm_count=sm_count,
+            qk_rope_head_dim=qk_rope_head_dim,
+            q_dtype=q_dtype,
+            max_seq_len=max_seq_len,
+        )
+    padded_heads, _ = _resolve_trtllm_gen_sparse_mla_padded_heads_with_bytes(
+        num_heads_q,
+        sparse_mla_top_k,
+        usable_workspace_bytes=usable_workspace_bytes,
+        batch_size=batch_size,
+        q_len=q_len,
+        num_tokens=num_tokens,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        page_size=page_size,
+        max_seq_len=max_seq_len,
+        sm_count=sm_count,
+        lse_requested=lse_requested,
+        q_dtype=q_dtype,
+        kv_dtype=kv_dtype,
+        out_dtype=out_dtype,
+    )
+    return padded_heads
 
 
 def _trtllm_gen_mla_incompatibility_reason(

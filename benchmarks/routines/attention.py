@@ -4721,9 +4721,15 @@ def testBatchMLAPagedAttentionWrapper(args):
     head_dim_ckv = args.head_dim_ckv
     head_dim_kpe = args.head_dim_kpe
     # Un-absorbed q/k nope width of the model the latent rank comes from:
-    # DeepSeek-V3/R1 (kv_lora_rank 512) uses 128, the smaller MLA config
-    # (kv_lora_rank 256) uses 64. It sets the softmax scale.
-    qk_nope_head_dim = 64 if head_dim_ckv == 256 else 128
+    # DeepSeek-V3/R1 (kv_lora_rank 512, kpe 64) uses 128, No-RoPE D512
+    # (kv_lora_rank 512, kpe 0) uses 256, and smaller MLA (kv_lora_rank 256)
+    # uses 64. It sets the softmax scale.
+    if head_dim_ckv == 256:
+        qk_nope_head_dim = 64
+    elif head_dim_ckv == 512 and head_dim_kpe == 0:
+        qk_nope_head_dim = 256
+    else:
+        qk_nope_head_dim = 128
     sparse_mla_top_k = args.sparse_mla_top_k
     if sparse_mla_top_k < 0:
         print("[ERROR] --sparse_mla_top_k must be >= 0. Exiting.")
@@ -4819,7 +4825,7 @@ def testBatchMLAPagedAttentionWrapper(args):
             continue
         if page_size not in [32, 64]:
             _drop_backend(backends, backend, "only supports page size 32 or 64")
-        elif 64 < num_qo_heads < 128:
+        elif sparse_mla_top_k == 0 and 64 < num_qo_heads < 128:
             _drop_backend(backends, backend, "does not support 64 < num_qo_heads < 128")
     if "trtllm-gen" in backends and q_dtype != kv_dtype:
         _drop_backend(
@@ -5003,11 +5009,22 @@ def testBatchMLAPagedAttentionWrapper(args):
             sparse_mla_top_k,
             page_size,
         )
+        if head_dim_kpe == 0 and sparse_active_rows is not None:
+            # Native No-RoPE D512 TRTLLM-GEN requires flattened positive INT32
+            # per-query active top-k lengths (actual_seq_lens_kv >= s_qo >= 1).
+            mla_sparse_kwargs["sparse_mla_top_k_lens"] = (
+                sparse_active_rows.reshape(-1).clamp(min=1).to(torch.int32).contiguous()
+            )
     workspace_buffer = torch.empty(512 * 1024 * 1024, dtype=torch.int8, device=device)
     mla_multi_ctas_kv_counter_buffer = None
     if "trtllm-native" in backends:
+        counter_heads = (
+            max(num_qo_heads, 128)
+            if (sparse_mla_top_k > 0 and 64 < num_qo_heads < 128)
+            else num_qo_heads
+        )
         counter_bytes = get_trtllm_gen_multi_ctas_kv_counter_bytes(
-            batch_size, num_qo_heads, get_device_sm_count(device)
+            batch_size, counter_heads, get_device_sm_count(device)
         )
         mla_multi_ctas_kv_counter_buffer = torch.zeros(
             counter_bytes, dtype=torch.uint8, device=device

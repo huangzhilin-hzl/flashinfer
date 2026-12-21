@@ -30,12 +30,13 @@ namespace flashinfer {
 // Each thread handles one (token, head) pair indexed by elem_idx in [0, num_tokens*num_heads_q).
 // Compute scaled log-sum-exp from natural-log max `m` and denominator `d`:
 //   lse = lse_scale * (log2e * m + log2(d)) = (lse_scale * log2e) * m + lse_scale * log2(d).
-// Precomputing m_scale = float(double(lse_scale) * log2e_d) eliminates intermediate FP32 overflow
+// Precomputing m_scale = float(double(lse_scale) * log2e_d) avoids intermediate FP32 saturation
 // in `log2e * m` when computing natural-log LSE (m_scale == 1.0f) for extreme finite sinks
 // (e.g. m = 3e38, d = 1), while preserving exact base-2 behavior (lse_scale == 1.0f -> log2e).
 __global__ void ComputeLSEFromMDKernel(float2* __restrict__ md, float* __restrict__ lse,
                                        int num_heads_q, int64_t lse_stride_tokens, float m_scale,
-                                       float lse_scale, int64_t lse_stride_heads, int n) {
+                                       float lse_scale, int64_t lse_stride_heads, int n,
+                                       float const* __restrict__ attention_sinks) {
   int elem_idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (elem_idx >= n) return;
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
@@ -48,7 +49,14 @@ __global__ void ComputeLSEFromMDKernel(float2* __restrict__ md, float* __restric
   int head_idx = elem_idx - token_idx * num_heads_q;
   int64_t out_idx = static_cast<int64_t>(token_idx) * lse_stride_tokens +
                     static_cast<int64_t>(head_idx) * lse_stride_heads;
-  lse[out_idx] = m_scale * m + lse_scale * math::ptx_log2(d);
+  // Prebuilt TRTLLM-GEN cubins evaluate `d = sum_i exp(logit_i - m) + exp(sink - m)` without
+  // rebasing `m` onto `max(m, sink)`. Since `sum_i exp(logit_i - m) <= N_kv << FLT_MAX`,
+  // `d == INFINITY` with finite/neg-inf `m` occurs only when `exp(sink - m)` saturated FP32 to
+  // +inf, where `ln(sum_i exp(logit_i) + exp(sink))` equals `sink` to full FP32 precision.
+  float lse_val = (attention_sinks != nullptr && !isnan(m) && m < INFINITY && d == INFINITY)
+                      ? (m_scale * attention_sinks[head_idx])
+                      : (m_scale * m + lse_scale * math::ptx_log2(d));
+  lse[out_idx] = lse_val;
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.launch_dependents;");
 #endif
@@ -57,7 +65,7 @@ __global__ void ComputeLSEFromMDKernel(float2* __restrict__ md, float* __restric
 inline cudaError_t ComputeLSEFromMD(float2* md, float* lse, int num_tokens, int num_heads_q,
                                     int64_t lse_stride_tokens, float lse_scale,
                                     int64_t lse_stride_heads, bool launch_with_pdl,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream, float const* attention_sinks = nullptr) {
   int n = num_tokens * num_heads_q;
   int num_threads = std::min(1024, UpPowerOfTwo(n));
   int num_blocks = ceil_div(n, num_threads);
@@ -75,7 +83,7 @@ inline cudaError_t ComputeLSEFromMD(float2* md, float* lse, int num_tokens, int 
 
   FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, ComputeLSEFromMDKernel, md, lse, num_heads_q,
                                           lse_stride_tokens, m_scale, lse_scale, lse_stride_heads,
-                                          n));
+                                          n, attention_sinks));
   return cudaSuccess;
 }
 

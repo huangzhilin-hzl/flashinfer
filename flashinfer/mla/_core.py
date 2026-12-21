@@ -62,6 +62,7 @@ from ..trace.templates.attention import (
     xqa_batch_decode_mla_trace,
 )
 from ..utils import (
+    _check_trtllm_gen_sink_aliasing,
     check_shape_dtype_device,
     check_trtllm_gen_sm107_only_feature,
     device_support_pdl,
@@ -2919,6 +2920,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         sm_count,
         query.device,
     )
+    _check_trtllm_gen_sink_aliasing(sinks, out=out, out_scale_factor=dsv4_output_scale)
     run_func(
         out,
         query_flat,
@@ -2960,9 +2962,9 @@ from ._batch_mla._backends.trtllm_gen_backend import (
     _TRTLLM_GEN_SOFTMAX_STATS_GUARD_BYTES,
     get_trtllm_gen_fmha_module,
     _prepare_trtllm_gen_mla_output,
+    _resolve_trtllm_gen_sparse_mla_padded_heads_with_bytes,
     _trtllm_gen_mla_incompatibility_reason,
-    _trtllm_gen_mla_required_workspace_bytes,
-    _trtllm_gen_sparse_mla_padded_heads,
+    _trtllm_gen_sparse_mla_min_padded_heads,
     _trtllm_gen_usable_workspace_bytes,
     _validate_trtllm_gen_functional_inputs,
 )
@@ -3552,31 +3554,34 @@ def _trtllm_gen_mla_max_supported_batch(
     """Largest batch TRTLLM-GEN's LSE stats + split-KV scratch fit in workspace."""
     if not lse_requested:
         return _TRTLLM_GEN_MLA_MAX_BATCH
-    padded_heads = _trtllm_gen_sparse_mla_padded_heads(num_heads, sparse_mla_top_k)
+    min_padded_heads = _trtllm_gen_sparse_mla_min_padded_heads(
+        num_heads, sparse_mla_top_k
+    )
     q_rounded = ((q_len + 255) // 256) * 256
-    bytes_per_batch = 8 * padded_heads * q_rounded
+    bytes_per_batch_min = 8 * min_padded_heads * q_rounded
     usable = workspace_bytes - _TRTLLM_GEN_SOFTMAX_STATS_GUARD_BYTES
-    if bytes_per_batch <= 0 or usable <= 0:
+    if bytes_per_batch_min <= 0 or usable <= 0:
         return 1
-    lse_cap = min(_TRTLLM_GEN_MLA_MAX_BATCH, usable // bytes_per_batch)
+    lse_cap = min(_TRTLLM_GEN_MLA_MAX_BATCH, usable // bytes_per_batch_min)
     if lse_cap <= 0:
         return 1
     if sm_count <= 0 or max_seq_len <= 0:
         return max(1, lse_cap)
-    # Whenever lse_cap > sm_count // 2, base_num_ctas >= lse_cap forces
-    # num_ctas_per_seq_kv == 1 (zero split-KV scratch), so lse_cap fits in O(1).
-    # Otherwise scan downward over at most sm_count // 2 batches to find the
-    # largest batch whose LSE stats plus split-KV scratch fit.
+    # Whenever lse_cap > sm_count, base_num_ctas >= lse_cap forces
+    # num_ctas_per_seq_kv == 1 (zero split-KV scratch) for min_padded_heads, so
+    # the first iteration succeeds in O(1); otherwise at most sm_count batches
+    # are scanned downward using the same workspace-aware head resolution.
     for batch in range(lse_cap, 0, -1):
-        required = _trtllm_gen_mla_required_workspace_bytes(
+        _, required = _resolve_trtllm_gen_sparse_mla_padded_heads_with_bytes(
+            num_heads,
+            sparse_mla_top_k,
+            usable_workspace_bytes=workspace_bytes,
             batch_size=batch,
             q_len=q_len,
-            padded_heads=padded_heads,
             kv_lora_rank=kv_lora_rank,
             qk_rope_head_dim=qk_rope_head_dim,
             page_size=page_size,
             max_seq_len=max_seq_len,
-            sparse_mla_top_k=sparse_mla_top_k,
             sm_count=sm_count,
             lse_requested=True,
             q_dtype=q_dtype,
@@ -6161,9 +6166,12 @@ def _mla_with_kv_cache_impl(
         Fused scale for MLA BMM2. TRTLLM-GEN accepts a FP32 tensor or float.
         Blackwell, CuteDSL, and XQA require a float. cuDNN and SM120/SM121 sparse
         v32/GLM require ``1.0``.
-    sinks : Optional[List[torch.Tensor]]
+    sinks : Optional[Union[torch.Tensor, Sequence[torch.Tensor]]]
         Additional value per head in the denominator of the softmax.
-        Supported by ``cake``, ``trtllm-gen``, ``cute-dsl``, and ``sparse``.
+        Accepts a 1D ``float32`` tensor of length ``num_qo_heads`` or a
+        singleton list/tuple containing one. Supported by ``cake``,
+        ``trtllm-gen``, ``cute-dsl``, and ``sparse``. On ``trtllm-gen``,
+        ``sinks`` must not share overlapping memory with ``out`` or ``lse``.
         On ``cute-dsl`` this requires the modular implementation;
         ``cute_dsl_impl="auto"`` (the default) promotes to modular
         automatically, and ``cute_dsl_impl="monolithic"`` with sinks set raises
@@ -6241,7 +6249,8 @@ def _mla_with_kv_cache_impl(
         * ``[batch_size * q_len_per_request, num_qo_heads]`` (TRTLLM-GEN
           native; accepted by sparse), or
         * ``[batch_size, q_len_per_request, num_qo_heads]`` (cute-dsl native;
-          also accepted by cute-dsl), or
+          also accepted by ``trtllm-gen`` via zero-copy 2D viewing or 3D
+          staging, and by ``sparse``), or
         * ``[total_q, num_qo_heads]`` for compact variable Q with monolithic
           CuTeDSL or cuDNN. cuDNN also accepts both fixed-Q shapes above.
 
@@ -6306,8 +6315,9 @@ def _mla_with_kv_cache_impl(
         that uses it, and be zero-initialized once. Allocate at least the number
         of bytes returned by ``get_trtllm_gen_multi_ctas_kv_counter_bytes`` for
         the current batch size, executed query-head count (for sparse MLA with
-        ``64 < num_heads < 128`` not divisible by 8, heads are padded internally
-        to the next multiple of 32, i.e., 96 or 128), and device SM count; a
+        ``64 < num_heads < 128``, hybrid routing may pad heads internally to 96
+        or 128 depending on token count, geometry, and workspace capacity), and
+        device SM count; a
         contiguous ``torch.uint8`` tensor created with ``torch.zeros`` is
         recommended. When internal head padding requires a larger counter than
         a caller-supplied buffer, the runner automatically uses workspace-owned
@@ -6784,6 +6794,16 @@ def _mla_with_kv_cache_impl(
             lse_copy_target: Optional[torch.Tensor] = None
             if return_lse or lse is not None:
                 lse, user_lse, lse_copy_target = _prepare_mla_uniform_lse(query, lse)
+
+            if sinks is not None and (
+                resolved_backend == "trtllm-gen"
+                or (
+                    resolved_backend == "auto"
+                    and trtllm_gen_not_supported_reason is None
+                )
+            ):
+                sink_for_alias = _normalize_optional_mla_sink(sinks, "trtllm-gen")
+                _check_trtllm_gen_sink_aliasing(sink_for_alias, out=out, lse=user_lse)
 
             page_size = kv_cache.shape[-2]
             cute_dsl_reason = None

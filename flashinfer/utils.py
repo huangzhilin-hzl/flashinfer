@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import bisect
 import contextlib
 import os
 import logging
@@ -1209,6 +1210,215 @@ def _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
             f"{counter_buffer_bytes} bytes, need {required_counter_bytes} bytes"
         )
     return counter_buffer
+
+
+def _tensors_share_overlapping_memory(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True if two tensors share any overlapping byte addresses.
+
+    Compares absolute virtual byte addresses rather than ``untyped_storage()``
+    identity so independently wrapped DLPack / external views of the same
+    memory are detected, and refines intersecting byte envelopes via
+    block-coalesced, clipped interval intersection so disjoint strided views
+    from one backing allocation are not falsely rejected.
+    """
+    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
+        return False
+
+    def _byte_bounds(t: torch.Tensor) -> Tuple[int, int]:
+        base = t.data_ptr()
+        elem = t.element_size()
+        neg_span = 0
+        pos_span = 0
+        for sz, st in zip(t.shape, t.stride(), strict=True):
+            if sz > 1:
+                if st < 0:
+                    neg_span += (sz - 1) * st
+                elif st > 0:
+                    pos_span += (sz - 1) * st
+        return base + neg_span * elem, base + (pos_span + 1) * elem
+
+    a_lo, a_hi = _byte_bounds(a)
+    b_lo, b_hi = _byte_bounds(b)
+    if a_hi <= b_lo or b_hi <= a_lo:
+        return False
+
+    def _coalesce_axes(t: torch.Tensor) -> Tuple[int, int, List[Tuple[int, int]]]:
+        elem = t.element_size()
+        base = t.data_ptr()
+        axes: List[Tuple[int, int]] = []
+        for sz, st in zip(t.shape, t.stride(), strict=True):
+            if sz <= 1 or st == 0:
+                continue
+            st_bytes = st * elem
+            if st_bytes < 0:
+                base += (sz - 1) * st_bytes
+                st_bytes = -st_bytes
+            axes.append((st_bytes, sz))
+        axes.sort(key=lambda x: x[0])
+        block_bytes = elem
+        rem: List[Tuple[int, int]] = []
+        for st_bytes, sz in axes:
+            if st_bytes == block_bytes:
+                block_bytes *= sz
+            else:
+                rem.append((st_bytes, sz))
+        rem.reverse()
+        return base, block_bytes, rem
+
+    base_a, block_a, axes_a = _coalesce_axes(a)
+    base_b, block_b, axes_b = _coalesce_axes(b)
+    if not axes_a and not axes_b:
+        return True
+
+    def _axis_block_count(axes_desc: List[Tuple[int, int]]) -> int:
+        total = 1
+        for _, sz in axes_desc:
+            total *= sz
+        return total
+
+    # Always enumerate the view with fewer coalesced blocks first (e.g., 1D sinks
+    # vs 2D/3D strided LSE/out), then query the larger view against its merged
+    # disjoint intervals with binary-search subtree pruning.
+    if _axis_block_count(axes_a) > _axis_block_count(axes_b):
+        base_a, block_a, axes_a, a_lo, a_hi, base_b, block_b, axes_b, b_lo, b_hi = (
+            base_b,
+            block_b,
+            axes_b,
+            b_lo,
+            b_hi,
+            base_a,
+            block_a,
+            axes_a,
+            a_lo,
+            a_hi,
+        )
+
+    def _clipped_intervals(
+        base: int,
+        block_bytes: int,
+        axes_desc: List[Tuple[int, int]],
+        clip_lo: int,
+        clip_hi: int,
+        max_intervals: int = 8192,
+    ) -> Optional[List[Tuple[int, int]]]:
+        n_axes = len(axes_desc)
+        rem_spans = [0] * n_axes
+        acc = 0
+        for i in range(n_axes - 1, -1, -1):
+            rem_spans[i] = acc
+            st, sz = axes_desc[i]
+            acc += (sz - 1) * st
+        intervals: List[Tuple[int, int]] = []
+
+        def _visit(depth: int, cur_base: int) -> bool:
+            if depth == n_axes:
+                end = cur_base + block_bytes
+                if cur_base < clip_hi and end > clip_lo:
+                    intervals.append((cur_base, end))
+                    if len(intervals) > max_intervals:
+                        return False
+                return True
+            st, sz = axes_desc[depth]
+            inner_hi_off = rem_spans[depth] + block_bytes
+            idx_lo = max(0, (clip_lo - cur_base - inner_hi_off) // st + 1)
+            idx_hi = min(sz - 1, (clip_hi - 1 - cur_base) // st)
+            for idx in range(idx_lo, idx_hi + 1):
+                if not _visit(depth + 1, cur_base + idx * st):
+                    return False
+            return True
+
+        if not _visit(0, base):
+            return None
+        if not intervals:
+            return intervals
+        intervals.sort()
+        merged: List[Tuple[int, int]] = [intervals[0]]
+        for lo, hi in intervals[1:]:
+            prev_lo, prev_hi = merged[-1]
+            if lo <= prev_hi:
+                if hi > prev_hi:
+                    merged[-1] = (prev_lo, hi)
+            else:
+                merged.append((lo, hi))
+        return merged
+
+    ia = _clipped_intervals(base_a, block_a, axes_a, b_lo, b_hi)
+    if ia is None:
+        return True
+    if not ia:
+        return False
+
+    ia_starts = [seg[0] for seg in ia]
+    ia_ends = [seg[1] for seg in ia]
+    n_b = len(axes_b)
+    subtree_spans = [block_b] * (n_b + 1)
+    for d in range(n_b - 1, -1, -1):
+        st, sz = axes_b[d]
+        subtree_spans[d] = (sz - 1) * st + subtree_spans[d + 1]
+
+    max_visits = 65536
+    visits = 0
+
+    def _intersects_b(depth: int, cur_base: int, lo_idx: int, hi_idx: int) -> bool:
+        nonlocal visits
+        visits += 1
+        if visits > max_visits:
+            return True
+        node_hi = cur_base + subtree_spans[depth]
+        lo_idx = bisect.bisect_right(ia_ends, cur_base, lo_idx, hi_idx)
+        hi_idx = bisect.bisect_left(ia_starts, node_hi, lo_idx, hi_idx)
+        if lo_idx >= hi_idx:
+            return False
+        if depth == n_b:
+            return True
+        st, sz = axes_b[depth]
+        child_span = subtree_spans[depth + 1]
+        idx = max(0, (ia_starts[lo_idx] - cur_base - child_span) // st + 1)
+        idx_max = min(sz - 1, (ia_ends[hi_idx - 1] - 1 - cur_base) // st)
+        k = lo_idx
+        while idx <= idx_max:
+            c_lo = cur_base + idx * st
+            k = bisect.bisect_right(ia_ends, c_lo, k, hi_idx)
+            if k >= hi_idx:
+                break
+            c_hi = c_lo + child_span
+            if ia_starts[k] >= c_hi:
+                next_idx = (ia_starts[k] - cur_base - child_span) // st + 1
+                idx = next_idx if next_idx > idx else idx + 1
+                continue
+            k_end = bisect.bisect_left(ia_starts, c_hi, k + 1, hi_idx)
+            if _intersects_b(depth + 1, c_lo, k, k_end):
+                return True
+            idx += 1
+        return False
+
+    return _intersects_b(0, base_b, 0, len(ia))
+
+
+def _check_trtllm_gen_sink_aliasing(
+    sinks: Optional[torch.Tensor],
+    *,
+    out: Optional[torch.Tensor] = None,
+    out_scale_factor: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
+) -> None:
+    """Reject aliasing between attention sinks and output/LSE buffers."""
+    if sinks is None:
+        return
+    if lse is not None and _tensors_share_overlapping_memory(sinks, lse):
+        raise ValueError(
+            "sinks and lse must not share overlapping memory for trtllm-gen backend."
+        )
+    if out is not None and _tensors_share_overlapping_memory(sinks, out):
+        raise ValueError(
+            "sinks and out must not share overlapping memory for trtllm-gen backend."
+        )
+    if out_scale_factor is not None and _tensors_share_overlapping_memory(
+        sinks, out_scale_factor
+    ):
+        raise ValueError(
+            "sinks and out_scale_factor must not share overlapping memory for trtllm-gen backend."
+        )
 
 
 def _check_trtllm_gen_fmha_io(

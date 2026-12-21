@@ -21,7 +21,9 @@ import torch
 
 from flashinfer.mla._batch_mla._backends.trtllm_gen_backend import (
     _BatchMLAPagedAttentionTrtllmGenBackend,
+    _resolve_trtllm_gen_sparse_mla_padded_heads,
     _trtllm_gen_mla_incompatibility_reason,
+    _trtllm_gen_sparse_mla_min_padded_heads,
     _trtllm_gen_sparse_mla_padded_heads,
 )
 from flashinfer.mla._sparse_mla_sm120 import _policy as sm120_policy
@@ -93,38 +95,60 @@ def test_trtllm_gen_incompatibility_reason_lifts_head_gap_only_for_sparse(
 
 
 @pytest.mark.parametrize(
-    "num_heads,sparse_mla_top_k,expected",
+    "num_heads,sparse_mla_top_k,num_tokens,sm_count,expected",
     [
         # Dense MLA never pads internally.
-        (96, 0, 96),
-        (70, 0, 70),
-        # Sparse <= 64 and 128 stay native.
-        (1, 128, 1),
-        (24, 128, 24),
-        (48, 128, 48),
-        (64, 128, 64),
-        (128, 128, 128),
-        # Sparse multiples of 8 in (64, 128) run native multi-tile SwapsMmaAb (zero pad).
-        (72, 128, 72),
-        (80, 128, 80),
-        (88, 128, 88),
-        (96, 2048, 96),
-        (104, 128, 104),
-        (112, 128, 112),
-        (120, 128, 120),
-        # Sparse non-multiples of 8 in (64, 128) pad to next multiple of 32.
-        (65, 128, 96),
-        (70, 128, 96),
-        (95, 128, 96),
-        (97, 128, 128),
-        (100, 2048, 128),
-        (127, 128, 128),
+        (96, 0, 1, 148, 96),
+        (96, 0, 64, 148, 96),
+        (70, 0, 1, 148, 70),
+        # Sparse <= 64 and 128 stay native at any batch size.
+        (1, 128, 1, 148, 1),
+        (24, 128, 64, 148, 24),
+        (48, 128, 64, 148, 48),
+        (64, 128, 64, 148, 64),
+        (128, 128, 64, 148, 128),
+        # Small-batch regime (num_tokens * 16 <= sm_count): H=96 runs zero-copy 3xQ32;
+        # 65..95 (including Q8/Q16 multiples 72/80/88) pad to 96; 97..127 pad to 128.
+        (65, 128, 1, 148, 96),
+        (70, 128, 1, 148, 96),
+        (72, 128, 1, 148, 96),
+        (80, 128, 4, 148, 96),
+        (88, 128, 8, 148, 96),
+        (95, 128, 9, 148, 96),
+        (96, 2048, 1, 148, 96),
+        (96, 2048, 9, 148, 96),
+        (97, 128, 1, 148, 128),
+        (100, 2048, 1, 148, 128),
+        (104, 128, 1, 148, 128),
+        (112, 128, 1, 148, 128),
+        (120, 128, 1, 148, 128),
+        (127, 128, 1, 148, 128),
+        # 2CTA regime (num_tokens * 16 > sm_count): all 65..127 pad to 128 for 2CTA Q64.
+        (65, 2048, 10, 148, 128),
+        (72, 2048, 16, 148, 128),
+        (80, 2048, 16, 148, 128),
+        (95, 2048, 10, 148, 128),
+        (96, 2048, 10, 148, 128),
+        (96, 2048, 64, 148, 128),
+        (120, 2048, 16, 148, 128),
     ],
 )
 def test_trtllm_gen_sparse_mla_padded_heads(
-    num_heads: int, sparse_mla_top_k: int, expected: int
+    num_heads: int,
+    sparse_mla_top_k: int,
+    num_tokens: int,
+    sm_count: int,
+    expected: int,
 ) -> None:
-    assert _trtllm_gen_sparse_mla_padded_heads(num_heads, sparse_mla_top_k) == expected
+    assert (
+        _trtllm_gen_sparse_mla_padded_heads(
+            num_heads,
+            sparse_mla_top_k,
+            num_tokens=num_tokens,
+            sm_count=sm_count,
+        )
+        == expected
+    )
 
 
 def _make_mock_trtllm_runner(
@@ -168,8 +192,9 @@ def _make_mock_trtllm_runner(
     return backend
 
 
-@pytest.mark.parametrize("num_heads", [72, 80, 96, 112, 120])
-def test_trtllm_gen_runner_zero_copy_native_for_multiples_of_8(num_heads: int) -> None:
+def test_trtllm_gen_runner_zero_copy_native_for_h96_small_batch_and_pads_for_2cta() -> (
+    None
+):
     captured = {}
 
     def fake_native_run(*args):
@@ -179,12 +204,14 @@ def test_trtllm_gen_runner_zero_copy_native_for_multiples_of_8(num_heads: int) -
         captured["sinks"] = args[22]
         captured["lse"] = args[28]
 
+    num_heads = 96
     kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
     sinks = torch.randn(num_heads, dtype=torch.float32)
     lse = torch.empty((2, num_heads), dtype=torch.float32)
     runner = _make_mock_trtllm_runner(
         native_run=fake_native_run,
         kv_cache=kv_cache,
+        sm_count=148,
         sinks=sinks,
         return_lse=True,
         lse=lse,
@@ -209,6 +236,30 @@ def test_trtllm_gen_runner_zero_copy_native_for_multiples_of_8(num_heads: int) -
     assert captured["lse"] is lse
     assert captured["sinks"] is sinks
     assert captured["counter"] is counter
+
+    # Once num_tokens * 16 > sm_count (B=16 on 148 SMs), H=96 pads to 128 for 2CTA Q64
+    # when the workspace fits the wider execution width.
+    captured.clear()
+    lse_large = torch.empty((16, num_heads), dtype=torch.float32)
+    runner_large = _make_mock_trtllm_runner(
+        native_run=fake_native_run,
+        kv_cache=kv_cache,
+        sm_count=148,
+        sinks=sinks,
+        return_lse=True,
+        lse=lse_large,
+        workspace_size=32 * 1024 * 1024,
+    )
+    q_large = torch.randn((16, 1, num_heads, 576), dtype=torch.bfloat16)
+    bt_large = torch.zeros((16, 1, 128), dtype=torch.int32)
+    sl_large = torch.full((16,), 128, dtype=torch.int32)
+    out_large = torch.empty((16, 1, num_heads, 512), dtype=torch.bfloat16)
+    ret_large = runner_large.forward([q_large, bt_large, sl_large, out_large])
+    assert ret_large is out_large
+    assert tuple(captured["query"].shape) == (16, 128, 576)
+    assert tuple(captured["out"].shape) == (16, 1, 128, 512)
+    assert tuple(captured["lse"].shape) == (16, 128)
+    assert tuple(captured["sinks"].shape) == (128,)
 
 
 @pytest.mark.parametrize(
@@ -3076,3 +3127,613 @@ def test_has_overlapping_strides_exact_2d_gcd(monkeypatch) -> None:
     assert torch.equal(
         interleaved_disjoint, torch.full((2, 96), 7.0, dtype=torch.float32)
     )
+
+
+def test_trtllm_gen_sparse_mla_bf16_d512_crossover_and_workspace_fallback() -> None:
+    """BF16 D512 switches early to 128; tight workspaces fall back to narrower widths."""
+    import flashinfer.mla._core as mla_core
+
+    # BF16 D512 (qk_rope_head_dim=0, effective_kv > 512): threshold_mul=48 -> B>=4 on 148 SMs.
+    for num_tokens, expected in ((1, 96), (2, 96), (3, 96), (4, 128), (8, 128)):
+        assert (
+            _trtllm_gen_sparse_mla_padded_heads(
+                96,
+                2048,
+                num_tokens=num_tokens,
+                sm_count=148,
+                qk_rope_head_dim=0,
+                q_dtype=torch.bfloat16,
+                max_seq_len=8192,
+            )
+            == expected
+        )
+    # K<=512, FP8 D512, and BF16 D576 keep threshold_mul=16 (switch at num_tokens >= 10).
+    assert (
+        _trtllm_gen_sparse_mla_padded_heads(
+            96,
+            512,
+            num_tokens=8,
+            sm_count=148,
+            qk_rope_head_dim=0,
+            q_dtype=torch.bfloat16,
+            max_seq_len=8192,
+        )
+        == 96
+    )
+    assert (
+        _trtllm_gen_sparse_mla_padded_heads(
+            96,
+            2048,
+            num_tokens=8,
+            sm_count=148,
+            qk_rope_head_dim=0,
+            q_dtype=torch.float8_e4m3fn,
+            max_seq_len=8192,
+        )
+        == 96
+    )
+    assert (
+        _trtllm_gen_sparse_mla_padded_heads(
+            96,
+            2048,
+            num_tokens=8,
+            sm_count=148,
+            qk_rope_head_dim=64,
+            q_dtype=torch.bfloat16,
+            max_seq_len=8192,
+        )
+        == 96
+    )
+
+    # Workspace-aware fallback preserves every previously feasible SM103 workspace.
+    mib = 1024 * 1024
+    fallback_cases = [
+        (96, 10, True, 8 * mib, 96),
+        (96, 16, True, 12 * mib, 96),
+        (96, 32, False, 8 * mib, 96),
+        (96, 32, True, 16 * mib, 96),
+        (96, 512, True, 128 * mib, 96),
+        (112, 512, True, 128 * mib, 112),
+        # Ample workspace keeps the fast 128 promotion.
+        (96, 16, True, 32 * mib, 128),
+        (96, 32, False, 32 * mib, 128),
+    ]
+    for heads, batch, lse_req, ws_bytes, expected_heads in fallback_cases:
+        resolved = _resolve_trtllm_gen_sparse_mla_padded_heads(
+            heads,
+            2048,
+            usable_workspace_bytes=ws_bytes,
+            batch_size=batch,
+            q_len=1,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            page_size=64,
+            max_seq_len=8192,
+            sm_count=148,
+            lse_requested=lse_req,
+            q_dtype=torch.bfloat16,
+            kv_dtype=torch.bfloat16,
+            out_dtype=torch.bfloat16,
+        )
+        assert resolved == expected_heads, (
+            f"heads={heads}, batch={batch}, lse={lse_req}, ws={ws_bytes}"
+        )
+
+    # Verify runner.forward() and _supports_batch_workspace() both honor fallback.
+    kv_cache = torch.zeros((4, 1, 64, 576), dtype=torch.bfloat16)
+    seen_q_heads: list[int] = []
+    runner_tight = _make_mock_trtllm_runner(
+        native_run=lambda *args: seen_q_heads.append(args[2].size(1)),
+        kv_cache=kv_cache,
+        max_seq_len=8192,
+        sparse_mla_top_k=2048,
+        sm_count=148,
+        return_lse=True,
+        lse=torch.empty((16, 96), dtype=torch.float32),
+        workspace_size=12 * mib,
+    )
+    inputs_16 = [
+        torch.randn((16, 1, 96, 576), dtype=torch.bfloat16),
+        torch.zeros((16, 1, 2048), dtype=torch.int32),
+        torch.full((16,), 8192, dtype=torch.int32),
+        torch.empty((16, 1, 96, 512), dtype=torch.bfloat16),
+    ]
+    assert runner_tight._supports_batch_workspace(inputs_16, 16) is True
+    runner_tight.forward(inputs_16)
+    assert seen_q_heads == [96]
+
+    # _trtllm_gen_mla_max_supported_batch matches for max_seq_len=0 and 8192 (no over-estimation).
+    cap_zero = mla_core._trtllm_gen_mla_max_supported_batch(
+        128 * mib,
+        q_len=1,
+        num_heads=96,
+        sparse_mla_top_k=2048,
+        lse_requested=True,
+        page_size=64,
+        max_seq_len=0,
+        sm_count=148,
+    )
+    cap_8192 = mla_core._trtllm_gen_mla_max_supported_batch(
+        128 * mib,
+        q_len=1,
+        num_heads=96,
+        sparse_mla_top_k=2048,
+        lse_requested=True,
+        page_size=64,
+        max_seq_len=8192,
+        sm_count=148,
+    )
+    assert cap_zero == 677
+    assert cap_8192 == 677
+    assert _trtllm_gen_sparse_mla_min_padded_heads(96, 2048) == 96
+    assert _trtllm_gen_sparse_mla_min_padded_heads(112, 2048) == 112
+    assert _trtllm_gen_sparse_mla_min_padded_heads(95, 2048) == 96
+    assert _trtllm_gen_sparse_mla_min_padded_heads(97, 2048) == 128
+
+
+def test_trtllm_gen_rejects_sinks_aliasing_lse_or_out() -> None:
+    """P2-3: Reject overlapping sinks/lse or sinks/out storage before native launch."""
+    kv_cache = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    q = torch.randn((2, 1, 96, 576), dtype=torch.bfloat16)
+    bt = torch.zeros((2, 1, 128), dtype=torch.int32)
+    sl = torch.full((2,), 128, dtype=torch.int32)
+    out = torch.empty((2, 1, 96, 512), dtype=torch.bfloat16)
+    lse = torch.empty((2, 96), dtype=torch.float32)
+
+    launch_calls = 0
+
+    def forbid_launch(*args):
+        nonlocal launch_calls
+        launch_calls += 1
+
+    # Aliasing sinks = lse[0] must raise ValueError.
+    runner_lse_alias = _make_mock_trtllm_runner(
+        native_run=forbid_launch,
+        kv_cache=kv_cache,
+        sinks=lse[0],
+        return_lse=True,
+        lse=lse,
+    )
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        runner_lse_alias.forward([q, bt, sl, out])
+
+    # Aliasing sinks with out storage must also raise ValueError.
+    out_alias_sinks = out.view(torch.float32).reshape(-1)[:96]
+    runner_out_alias = _make_mock_trtllm_runner(
+        native_run=forbid_launch,
+        kv_cache=kv_cache,
+        sinks=out_alias_sinks,
+        return_lse=False,
+    )
+    with pytest.raises(ValueError, match="sinks and out must not share overlapping"):
+        runner_out_alias.forward([q, bt, sl, out])
+
+    # Disjoint slices of the same backing storage must still be allowed.
+    backing = torch.zeros((3, 96), dtype=torch.float32)
+    disjoint_lse = backing[:2]
+    disjoint_sinks = backing[2]
+    called = []
+    runner_disjoint = _make_mock_trtllm_runner(
+        native_run=lambda *args: called.append(True),
+        kv_cache=kv_cache,
+        sinks=disjoint_sinks,
+        return_lse=True,
+        lse=disjoint_lse,
+    )
+    runner_disjoint.forward([q, bt, sl, out])
+    assert called == [True]
+    assert launch_calls == 0
+
+    # P1-1: Planned backend _run() rejects sinks/lse overlap even when return_lse=False.
+    planned = _BatchMLAPagedAttentionTrtllmGenBackend(
+        torch.zeros(16 * 1024 * 1024, dtype=torch.uint8)
+    )
+    planned._is_planned = True
+    planned._native_run = forbid_launch
+    planned._sm_count = 148
+    planned._kv_lora_rank = 512
+    planned._qk_rope_head_dim = 64
+    planned._page_size = 32
+    planned._max_seq_len = 128
+    planned._bmm1_scale = 1.0
+    planned._bmm2_scale = 1.0
+    planned._enable_pdl = False
+    planned._batch_size = 2
+    planned._q_len = 1
+    planned._has_ragged_query = False
+    planned._max_q_len = 1
+    planned._total_q = 2
+    planned._num_heads = 96
+    planned._q_data_type = torch.bfloat16
+    planned._kv_data_type = torch.bfloat16
+    planned._block_tables = torch.zeros((2, 4), dtype=torch.int32)
+    planned._seq_lens = torch.full((2,), 128, dtype=torch.int32)
+    planned._cum_seq_lens_q = torch.tensor([0, 1, 2], dtype=torch.int32)
+    planned._multi_ctas_kv_counter_buffer = torch.zeros(4096, dtype=torch.uint8)
+    planned._sparse_mla_top_k = 0
+    planned._uses_shared_paged_kv_idx = True
+    planned._use_fp16_softmax = None
+    planned_q = torch.randn((2, 96, 576), dtype=torch.bfloat16)
+    planned_kv = torch.zeros((4, 32, 576), dtype=torch.bfloat16)
+    planned_out = torch.empty((2, 96, 512), dtype=torch.bfloat16)
+    for ret_lse in (False, True):
+        with pytest.raises(
+            ValueError, match="sinks and lse must not share overlapping"
+        ):
+            planned._run(
+                query=planned_q,
+                kv_cache=planned_kv,
+                out=planned_out,
+                lse=lse,
+                return_lse=ret_lse,
+                sinks=lse[0],
+            )
+
+    # P1-3: DLPack-wrapped view sharing virtual memory with different storage object.
+    dlpack_sinks = torch.from_dlpack(lse[1])
+    assert dlpack_sinks.data_ptr() == lse[1].data_ptr()
+    runner_dlpack = _make_mock_trtllm_runner(
+        native_run=forbid_launch,
+        kv_cache=kv_cache,
+        sinks=dlpack_sinks,
+        return_lse=True,
+        lse=lse,
+    )
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        runner_dlpack.forward([q, bt, sl, out])
+
+    # P2-5: Valid disjoint strided views with intersecting byte envelopes must pass.
+    col_backing = torch.zeros((2, 192), dtype=torch.float32)
+    lse_left = col_backing[:, :96]
+    sinks_right = col_backing[0, 96:]
+    called.clear()
+    runner_col_disjoint = _make_mock_trtllm_runner(
+        native_run=lambda *args: called.append(True),
+        kv_cache=kv_cache,
+        sinks=sinks_right,
+        return_lse=True,
+        lse=lse_left,
+    )
+    runner_col_disjoint.forward([q, bt, sl, out])
+    assert called == [True]
+
+    lse_even = col_backing[:, 0::2]
+    sinks_odd = col_backing[0, 1::2]
+    called.clear()
+    runner_interleaved = _make_mock_trtllm_runner(
+        native_run=lambda *args: called.append(True),
+        kv_cache=kv_cache,
+        sinks=sinks_odd,
+        return_lse=True,
+        lse=lse_even,
+    )
+    runner_interleaved.forward([q, bt, sl, out])
+    assert called == [True]
+
+    # Smaller-first binary-search-pruned overlap handles large disjoint strided views
+    # without hitting the interval cap (e.g., H=96/128 or B=512 strided LSE vs 1D slice).
+    from flashinfer.utils import _tensors_share_overlapping_memory
+
+    for h in (8, 88, 96, 128):
+        grid = torch.zeros((h, 2 * h), dtype=torch.float32)
+        assert not _tensors_share_overlapping_memory(grid[:, 1], grid[:, ::2])
+        assert not _tensors_share_overlapping_memory(grid[:, ::2], grid[:, 1])
+        assert _tensors_share_overlapping_memory(grid[:, 0], grid[:, ::2])
+        assert _tensors_share_overlapping_memory(grid[:, ::2], grid[:, 0])
+    big_grid = torch.zeros((512, 192), dtype=torch.float32)
+    assert not _tensors_share_overlapping_memory(big_grid[0, 1::2], big_grid[:, 0::2])
+    assert _tensors_share_overlapping_memory(big_grid[511, 0::2], big_grid[:, 0::2])
+    assert launch_calls == 0
+
+
+def test_trtllm_gen_staged_3d_lse_and_non_mla_sink_aliasing(monkeypatch) -> None:
+    """P1-2 & P1-4: Catch 3D staged LSE aliasing in MLA and sink aliasing in non-MLA FMHA."""
+    import flashinfer.decode as fi_decode
+    import flashinfer.mla._batch_mla._backends.trtllm_gen_backend as trtllm_mod
+    import flashinfer.mla._core as mla_core
+    import flashinfer.prefill as fi_prefill
+    from flashinfer.utils import _check_trtllm_gen_sink_aliasing
+
+    monkeypatch.setattr(mla_core, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(mla_core, "get_device_sm_count", lambda device: 148)
+    launch_calls = 0
+
+    def record_launch(*args):
+        nonlocal launch_calls
+        launch_calls += 1
+
+    class _FakeMod:
+        trtllm_paged_attention_decode = staticmethod(record_launch)
+        trtllm_paged_attention_context = staticmethod(record_launch)
+        trtllm_ragged_attention = staticmethod(record_launch)
+
+    monkeypatch.setattr(trtllm_mod, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+
+    # P1-2: Non-flattenable 3D user_lse (backing[:, :2, :]) with sinks = backing[0, 0].
+    backing = torch.zeros((2, 3, 96), dtype=torch.float32)
+    lse_3d = backing[:, :2, :]
+    q = torch.randn((2, 2, 96, 576), dtype=torch.bfloat16)
+    kv = torch.zeros((4, 1, 32, 576), dtype=torch.bfloat16)
+    bt = torch.zeros((2, 2, 128), dtype=torch.int32)
+    sl = torch.full((2,), 128, dtype=torch.int32)
+    ws = torch.zeros(16 * 1024 * 1024, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        mla_core._mla_with_kv_cache_impl(
+            query=q,
+            kv_cache=kv,
+            workspace_buffer=ws,
+            qk_nope_head_dim=128,
+            kv_lora_rank=512,
+            qk_rope_head_dim=64,
+            block_tables=bt,
+            seq_lens=sl,
+            max_seq_len=128,
+            sparse_mla_top_k=128,
+            sinks=backing[0, 0],
+            lse=lse_3d,
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+    assert launch_calls == 0
+
+    # Disjoint slice backing[0, 2, :] of the same 3D buffer must succeed.
+    mla_core._mla_with_kv_cache_impl(
+        query=q,
+        kv_cache=kv,
+        workspace_buffer=ws,
+        qk_nope_head_dim=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        block_tables=bt,
+        seq_lens=sl,
+        max_seq_len=128,
+        sparse_mla_top_k=128,
+        sinks=backing[0, 2, :],
+        lse=lse_3d,
+        return_lse=True,
+        backend="trtllm-gen",
+    )
+    assert launch_calls == 1
+
+    # P1-4: Non-MLA trtllm-gen decode & prefill reject sinks aliasing lse / out.
+    monkeypatch.setattr(fi_decode, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(fi_decode, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr(fi_decode, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+    monkeypatch.setattr(fi_prefill, "device_support_pdl", lambda device: False)
+    monkeypatch.setattr(fi_prefill, "get_device_sm_count", lambda device: 148)
+    monkeypatch.setattr(fi_prefill, "get_trtllm_gen_fmha_module", lambda: _FakeMod)
+
+    non_mla_lse = torch.zeros((4, 8), dtype=torch.float32)
+    non_mla_out = torch.empty((4, 8, 128), dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        _check_trtllm_gen_sink_aliasing(
+            non_mla_lse[0], out=non_mla_out, lse=non_mla_lse
+        )
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        fi_decode.trtllm_batch_decode_with_kv_cache(
+            query=torch.randn((2, 8, 128), dtype=torch.bfloat16),
+            kv_cache=torch.zeros((4, 2, 1, 16, 128), dtype=torch.bfloat16),
+            workspace_buffer=torch.zeros(1024 * 1024, dtype=torch.uint8),
+            block_tables=torch.zeros((2, 2), dtype=torch.int32),
+            seq_lens=torch.full((2,), 16, dtype=torch.int32),
+            max_seq_len=32,
+            bmm1_scale=1.0,
+            bmm2_scale=1.0,
+            sinks=non_mla_lse[0],
+            lse=non_mla_lse[:2],
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        fi_prefill.trtllm_batch_context_with_kv_cache(
+            query=torch.randn((4, 8, 128), dtype=torch.bfloat16),
+            kv_cache=torch.zeros((4, 2, 1, 16, 128), dtype=torch.bfloat16),
+            workspace_buffer=torch.zeros(1024 * 1024, dtype=torch.uint8),
+            block_tables=torch.zeros((2, 2), dtype=torch.int32),
+            seq_lens=torch.full((2,), 16, dtype=torch.int32),
+            max_q_len=2,
+            max_kv_len=32,
+            bmm1_scale=1.0,
+            bmm2_scale=1.0,
+            batch_size=2,
+            cum_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32),
+            cum_seq_lens_kv=torch.tensor([0, 16, 32], dtype=torch.int32),
+            sinks=non_mla_lse[0],
+            lse=non_mla_lse,
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        fi_prefill.trtllm_ragged_attention_deepseek(
+            query=torch.randn((4, 8, 128), dtype=torch.bfloat16),
+            key=torch.randn((4, 1, 128), dtype=torch.bfloat16),
+            value=torch.randn((4, 1, 128), dtype=torch.bfloat16),
+            workspace_buffer=torch.zeros(1024 * 1024, dtype=torch.uint8),
+            seq_lens=torch.tensor([2, 2], dtype=torch.int32),
+            max_q_len=2,
+            max_kv_len=2,
+            bmm1_scale=1.0,
+            bmm2_scale=1.0,
+            o_sf_scale=1.0,
+            batch_size=2,
+            window_left=-1,
+            cum_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32),
+            cum_seq_lens_kv=torch.tensor([0, 2, 4], dtype=torch.int32),
+            enable_pdl=False,
+            is_causal=True,
+            attention_sinks=non_mla_lse[0],
+            lse=non_mla_lse,
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+    # Non-contiguous attention_sinks must be rejected in trtllm-gen ragged attention
+    # (otherwise packed stride-1 kernel reads would alias interleaved LSE columns).
+    interleaved_buf = torch.zeros((4, 16), dtype=torch.float32)
+    with pytest.raises(ValueError, match="attention_sinks must be contiguous"):
+        fi_prefill.trtllm_ragged_attention_deepseek(
+            query=torch.randn((4, 8, 128), dtype=torch.bfloat16),
+            key=torch.randn((4, 1, 128), dtype=torch.bfloat16),
+            value=torch.randn((4, 1, 128), dtype=torch.bfloat16),
+            workspace_buffer=torch.zeros(1024 * 1024, dtype=torch.uint8),
+            seq_lens=torch.tensor([2, 2], dtype=torch.int32),
+            max_q_len=2,
+            max_kv_len=2,
+            bmm1_scale=1.0,
+            bmm2_scale=1.0,
+            o_sf_scale=1.0,
+            batch_size=2,
+            window_left=-1,
+            cum_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32),
+            cum_seq_lens_kv=torch.tensor([0, 2, 4], dtype=torch.int32),
+            enable_pdl=False,
+            is_causal=True,
+            attention_sinks=interleaved_buf[0, 1::2],
+            lse=interleaved_buf[:, ::2],
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+    assert launch_calls == 1
+
+    # trtllm_batch_context_with_kv_cache with lse=None (both return_lse=False and True)
+    # must succeed cleanly without touching lse.stride on None.
+    for ret_lse in (False, True):
+        res = fi_prefill.trtllm_batch_context_with_kv_cache(
+            query=torch.randn((4, 8, 128), dtype=torch.bfloat16),
+            kv_cache=torch.zeros((4, 2, 1, 16, 128), dtype=torch.bfloat16),
+            workspace_buffer=torch.zeros(1024 * 1024, dtype=torch.uint8),
+            block_tables=torch.zeros((2, 2), dtype=torch.int32),
+            seq_lens=torch.full((2,), 16, dtype=torch.int32),
+            max_q_len=2,
+            max_kv_len=32,
+            bmm1_scale=1.0,
+            bmm2_scale=1.0,
+            batch_size=2,
+            cum_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32),
+            cum_seq_lens_kv=torch.tensor([0, 16, 32], dtype=torch.int32),
+            lse=None,
+            return_lse=ret_lse,
+            backend="trtllm-gen",
+        )
+        if ret_lse:
+            assert isinstance(res, tuple) and len(res) == 2
+            assert res[1].shape == (4, 8)
+        else:
+            assert isinstance(res, torch.Tensor)
+    assert launch_calls == 3
+
+
+def test_trtllm_gen_bf16_d512_split_v_crossover_and_fast_path_agreement() -> None:
+    """P2-10 & P2-11: Split-V-aware BF16 D512 crossover and fast-path exactness."""
+    from flashinfer.mla._batch_mla._backends.trtllm_gen_backend import (
+        _trtllm_gen_mla_required_workspace_bytes,
+    )
+
+    # K=768 (3 KV splits -> threshold_mul=18 -> switches at B>=9 on 148 SMs).
+    assert (
+        _trtllm_gen_sparse_mla_padded_heads(
+            96,
+            768,
+            num_tokens=4,
+            sm_count=148,
+            qk_rope_head_dim=0,
+            q_dtype=torch.bfloat16,
+            max_seq_len=8192,
+        )
+        == 96
+    )
+    assert (
+        _trtllm_gen_sparse_mla_padded_heads(
+            96,
+            768,
+            num_tokens=9,
+            sm_count=148,
+            qk_rope_head_dim=0,
+            q_dtype=torch.bfloat16,
+            max_seq_len=8192,
+        )
+        == 128
+    )
+    # K=1024 (4 KV splits -> threshold_mul=24 -> switches at B>=7 on 148 SMs).
+    assert (
+        _trtllm_gen_sparse_mla_padded_heads(
+            96,
+            1024,
+            num_tokens=6,
+            sm_count=148,
+            qk_rope_head_dim=0,
+            q_dtype=torch.bfloat16,
+            max_seq_len=8192,
+        )
+        == 96
+    )
+    assert (
+        _trtllm_gen_sparse_mla_padded_heads(
+            96,
+            1024,
+            num_tokens=7,
+            sm_count=148,
+            qk_rope_head_dim=0,
+            q_dtype=torch.bfloat16,
+            max_seq_len=8192,
+        )
+        == 128
+    )
+    # max_seq_len clamping effective_kv to 512 keeps H=96 at B=8.
+    assert (
+        _trtllm_gen_sparse_mla_padded_heads(
+            96,
+            2048,
+            num_tokens=8,
+            sm_count=148,
+            qk_rope_head_dim=0,
+            q_dtype=torch.bfloat16,
+            max_seq_len=512,
+        )
+        == 96
+    )
+
+    # Verify O(1) fast path never returns a head width exceeding usable_workspace_bytes.
+    for sm in (72, 148, 216):
+        for batch in (1, 4, 10, 16, 32, 64, 128, 512):
+            for lse_req in (False, True):
+                for ws_mib in (8, 12, 16, 32, 128):
+                    ws_bytes = ws_mib * 1024 * 1024
+                    h = _resolve_trtllm_gen_sparse_mla_padded_heads(
+                        96,
+                        2048,
+                        usable_workspace_bytes=ws_bytes,
+                        batch_size=batch,
+                        q_len=1,
+                        kv_lora_rank=512,
+                        qk_rope_head_dim=64,
+                        page_size=64,
+                        max_seq_len=8192,
+                        sm_count=sm,
+                        lse_requested=lse_req,
+                    )
+                    req_h = _trtllm_gen_mla_required_workspace_bytes(
+                        batch_size=batch,
+                        q_len=1,
+                        padded_heads=h,
+                        kv_lora_rank=512,
+                        qk_rope_head_dim=64,
+                        page_size=64,
+                        max_seq_len=8192,
+                        sparse_mla_top_k=2048,
+                        sm_count=sm,
+                        lse_requested=lse_req,
+                    )
+                    req_96 = _trtllm_gen_mla_required_workspace_bytes(
+                        batch_size=batch,
+                        q_len=1,
+                        padded_heads=96,
+                        kv_lora_rank=512,
+                        qk_rope_head_dim=64,
+                        page_size=64,
+                        max_seq_len=8192,
+                        sparse_mla_top_k=2048,
+                        sm_count=sm,
+                        lse_requested=lse_req,
+                    )
+                    if req_96 <= ws_bytes:
+                        assert req_h <= ws_bytes

@@ -74,6 +74,7 @@ from .utils import (
     _check_kv_layout,
     _check_pos_encoding_mode,
     _check_trtllm_gen_fmha_io,
+    _check_trtllm_gen_sink_aliasing,
     _check_workspace_buffer_alignment,
     check_shape_dtype_device,
     check_has_sinks_undeclared,
@@ -5538,6 +5539,11 @@ def trtllm_batch_decode_with_kv_cache(
         else:
             lse_stride_tokens = 0
             lse_stride_heads = 0
+
+        if backend == "trtllm-gen":
+            _check_trtllm_gen_sink_aliasing(
+                sinks, out=out, out_scale_factor=out_scale_factor, lse=lse
+            )
 
         if request_order is not None:
             from .cake_fmha import (

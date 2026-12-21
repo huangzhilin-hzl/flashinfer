@@ -111,6 +111,7 @@ from .utils import (
     _check_kv_layout,
     _check_pos_encoding_mode,
     _check_trtllm_gen_fmha_io,
+    _check_trtllm_gen_sink_aliasing,
     _check_workspace_buffer_alignment,
     _get_cache_alibi_slopes_buf,
     _get_cache_buf,
@@ -11114,6 +11115,17 @@ def trtllm_ragged_attention_deepseek(
             )
     else:
         # --- trtllm-gen backend ---
+        if attention_sinks is not None:
+            check_shape_dtype_device(
+                attention_sinks,
+                (query.size(1),),
+                torch.float32,
+                query.device,
+                "attention_sinks",
+            )
+            if not attention_sinks.is_contiguous():
+                raise ValueError("attention_sinks must be contiguous")
+        _check_trtllm_gen_sink_aliasing(attention_sinks, out=out, lse=lse)
         run_func = get_trtllm_gen_fmha_module().trtllm_ragged_attention
         sm_count = get_device_sm_count(query.device)
 
@@ -12047,6 +12059,11 @@ def trtllm_batch_context_with_kv_cache(
     else:
         lse_stride_tokens = 0
         lse_stride_heads = 0
+
+    if backend != "cake":
+        _check_trtllm_gen_sink_aliasing(
+            sinks, out=out, out_scale_factor=out_scale_factor, lse=lse
+        )
 
     if backend == "cake" and (query.size(0) == 0 or max_q_len == 0 or batch_size == 0):
         # No request has a query token: there is nothing to attend or write,

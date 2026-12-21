@@ -556,10 +556,10 @@ class TllmGenFmhaKernel {
                                             params.enable_pdl, params.stream);
 
     if (params.lsePtr != nullptr) {
-      FLASHINFER_CUDA_CHECK(
-          flashinfer::ComputeLSEFromMD(params.softmaxStatsPtr, params.lsePtr, params.mSumOfSeqLensQ,
-                                       params.mNumHeadsQ, params.lseStrideTokens, params.lseScale,
-                                       params.lseStrideHeads, params.enable_pdl, params.stream));
+      FLASHINFER_CUDA_CHECK(flashinfer::ComputeLSEFromMD(
+          params.softmaxStatsPtr, params.lsePtr, params.mSumOfSeqLensQ, params.mNumHeadsQ,
+          params.lseStrideTokens, params.lseScale, params.lseStrideHeads, params.enable_pdl,
+          params.stream, params.ptrAttentionSinks));
     }
     return true;
   }
