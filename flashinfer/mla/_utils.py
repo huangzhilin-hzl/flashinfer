@@ -106,6 +106,11 @@ def _normalize_mla_kv_cache(kv_cache: torch.Tensor) -> torch.Tensor:
         return kv_cache.unsqueeze(1)
     if kv_cache.ndim != 4:
         raise ValueError(f"Expected kv_cache.ndim == 3 or 4, got {kv_cache.ndim}")
+    if kv_cache.shape[1] != 1:
+        raise ValueError(
+            "Expected MLA kv_cache to have 1 KV head (shape[1] == 1), "
+            f"got {kv_cache.shape[1]} (shape={tuple(kv_cache.shape)})"
+        )
     return kv_cache
 
 
@@ -130,6 +135,16 @@ def _check_mla_query_kv_shape(
         raise ValueError(f"Expected query.ndim == 3 or 4, got {query.ndim}")
 
     kv_cache = _normalize_mla_kv_cache(kv_cache)
+    if kv_cache.shape[2] <= 0:
+        raise ValueError(
+            "Expected MLA kv_cache to have positive page_size (shape[2] > 0), "
+            f"got {kv_cache.shape[2]} (shape={tuple(kv_cache.shape)})"
+        )
+    if kv_cache.device != query.device:
+        raise ValueError(
+            "Expected query and kv_cache to be on the same device, "
+            f"got {query.device} and {kv_cache.device}"
+        )
 
     is_deepseek_dimensions = (
         kv_lora_rank == deepseek_mla_dimensions.kv_lora_rank

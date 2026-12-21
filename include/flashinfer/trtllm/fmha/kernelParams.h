@@ -954,10 +954,13 @@ struct KernelParams {
     params.mStartTokenIdxSfO = options.mSfStartTokenIdx;
     params.mScaleSfKv = options.mScaleSfKv;
     params.ptrSoftmaxStats = options.softmaxStatsPtr;
-    // The sparseMlaTopK needs to be a multiple of 4 as we use 16B cpAsync instructions for the
-    // indices.
+    // The sparseMlaTopK needs to be a multiple of 4 and kvPageIdxPtr must be 16-byte aligned as we
+    // use 16B cpAsync instructions for the indices.
     FLASHINFER_CHECK(!options.isSparseMla() || (options.mSparseMlaTopK % 4) == 0,
                      "SparseMlaTopK must be a multiple of 4");
+    FLASHINFER_CHECK(!options.isSparseMla() || options.kvPageIdxPtr == nullptr ||
+                         (reinterpret_cast<std::uintptr_t>(options.kvPageIdxPtr) % 16) == 0,
+                     "SparseMla kvPageIdxPtr must be 16-byte aligned");
     params.mSparseAttnTopK = options.mSparseMlaTopK;
     // Whether to use block-sparse attention (per-KV-head page tables and sequence lengths).
     params.mUseBlockSparseAttention = options.mUseBlockSparseAttention;

@@ -433,18 +433,52 @@ def test_trtllm_gen_rejects_strided_out_broadcast_lse_counter_and_remap_alias() 
     def forbid_launch(*args):
         raise AssertionError("native launch must not be called")
 
-    # 1. Non-contiguous output with gap containing sinks must be rejected.
+    # 1. Non-contiguous output with gap containing sinks:
+    #    - functional forward() stages into a contiguous, disjoint buffer and
+    #      copies back without touching gap_sinks;
+    #    - planned _run() rejects non-contiguous out before launch.
     storage = torch.zeros((2, 1, num_heads, 1024), dtype=torch.bfloat16)
     strided_out = storage[..., :512]
     gap_sinks = storage[0, 0, 0, 512:768].view(torch.float32)
+    gap_sinks.fill_(1.5)
+    staged_calls = 0
+
+    def staged_launch(out_arg, *args):
+        nonlocal staged_calls
+        staged_calls += 1
+        assert out_arg.is_contiguous()
+        assert not _sink_overlaps_tensor(gap_sinks, out_arg)
+        out_arg.fill_(3.0)
+
     runner_strided = _make_mock_trtllm_runner(
+        native_run=staged_launch,
+        kv_cache=kv_cache,
+        sinks=gap_sinks,
+        return_lse=False,
+    )
+    ret = runner_strided.forward([q, bt, sl, strided_out])
+    assert ret is strided_out
+    assert staged_calls == 1
+    assert torch.all(strided_out == 3.0)
+    assert torch.all(gap_sinks == 1.5)
+
+    runner_planned = _make_mock_trtllm_runner(
         native_run=forbid_launch,
         kv_cache=kv_cache,
         sinks=gap_sinks,
         return_lse=False,
     )
+    runner_planned._num_heads = num_heads
+    runner_planned._total_q = 2
+    runner_planned._q_data_type = torch.bfloat16
+    runner_planned._kv_data_type = torch.bfloat16
     with pytest.raises(ValueError, match="out must be contiguous"):
-        runner_strided.forward([q, bt, sl, strided_out])
+        runner_planned._run(
+            query=q.reshape(2, num_heads, 576),
+            kv_cache=kv_cache.squeeze(1),
+            out=storage[:, 0, :, :512],
+            sinks=gap_sinks,
+        )
 
     # 2. Broadcast LSE (stride (0, 1)) must be rejected before launch.
     broadcast_lse = torch.empty((1, num_heads), dtype=torch.float32).expand(

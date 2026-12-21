@@ -2966,9 +2966,14 @@ batch_decode_sparse_mla_dsv4 = trtllm_batch_decode_sparse_mla_dsv4
 # Backend dependencies for functional dispatch and public API exports.
 from ._batch_mla._backends.trtllm_gen_backend import (
     _BatchMLAPagedAttentionTrtllmGenBackend,
+    _TRTLLM_GEN_SOFTMAX_STATS_GUARD_BYTES,
     get_trtllm_gen_fmha_module,
     _prepare_trtllm_gen_mla_output,
+    _resolve_trtllm_gen_sparse_mla_padded_heads_with_bytes,
     _trtllm_gen_mla_incompatibility_reason,
+    _trtllm_gen_sparse_mla_min_padded_heads,
+    _trtllm_gen_usable_workspace_bytes,
+    _validate_trtllm_gen_functional_inputs,
 )
 from ._batch_mla._backends._fa_common import (
     get_batch_mla_module as get_batch_mla_module,
@@ -3537,6 +3542,60 @@ def _cute_dsl_max_batch_search(
     return lo
 
 
+def _trtllm_gen_mla_max_supported_batch(
+    workspace_bytes: int,
+    q_len: int,
+    num_heads: int,
+    sparse_mla_top_k: int,
+    lse_requested: bool,
+    *,
+    kv_lora_rank: int = 512,
+    qk_rope_head_dim: int = 64,
+    page_size: int = 32,
+    max_seq_len: int = 0,
+    sm_count: int = 0,
+    q_dtype: torch.dtype = torch.bfloat16,
+    kv_dtype: torch.dtype = torch.bfloat16,
+    out_dtype: torch.dtype = torch.bfloat16,
+) -> int:
+    """Largest batch TRTLLM-GEN's LSE stats + split-KV scratch fit in workspace."""
+    if not lse_requested:
+        return _TRTLLM_GEN_MLA_MAX_BATCH
+    min_padded_heads = _trtllm_gen_sparse_mla_min_padded_heads(
+        num_heads, sparse_mla_top_k
+    )
+    q_rounded = ((q_len + 255) // 256) * 256
+    bytes_per_batch_min = 8 * min_padded_heads * q_rounded
+    usable = workspace_bytes - _TRTLLM_GEN_SOFTMAX_STATS_GUARD_BYTES
+    if bytes_per_batch_min <= 0 or usable <= 0:
+        return 1
+    lse_cap = min(_TRTLLM_GEN_MLA_MAX_BATCH, usable // bytes_per_batch_min)
+    if lse_cap <= 0:
+        return 1
+    if sm_count <= 0 or max_seq_len <= 0:
+        return max(1, lse_cap)
+    for batch in range(lse_cap, 0, -1):
+        _, required = _resolve_trtllm_gen_sparse_mla_padded_heads_with_bytes(
+            num_heads,
+            sparse_mla_top_k,
+            usable_workspace_bytes=workspace_bytes,
+            batch_size=batch,
+            q_len=q_len,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            page_size=page_size,
+            max_seq_len=max_seq_len,
+            sm_count=sm_count,
+            lse_requested=True,
+            q_dtype=q_dtype,
+            kv_dtype=kv_dtype,
+            out_dtype=out_dtype,
+        )
+        if required <= workspace_bytes:
+            return batch
+    return 1
+
+
 def _compute_mla_decode_buckets(
     workspace_buffer: torch.Tensor,
     runner_names: Sequence[str],
@@ -3548,6 +3607,14 @@ def _compute_mla_decode_buckets(
     cute_dsl_impl: str,
     sinks: Optional[Union[List[torch.Tensor], Tuple[torch.Tensor, ...], torch.Tensor]],
     enable_dcp: bool = False,
+    lse_requested: bool = False,
+    sparse_mla_top_k: int = 0,
+    sm_count: Optional[int] = None,
+    qk_rope_head_dim: int = 64,
+    page_size: int = 32,
+    q_dtype: torch.dtype = torch.bfloat16,
+    kv_dtype: torch.dtype = torch.bfloat16,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> Tuple[int, ...]:
     """Compute the autotune bucket list from kernel/workspace limits only.
 
@@ -3558,20 +3625,42 @@ def _compute_mla_decode_buckets(
     returning ``[]`` for the affected profiles.
 
     Caps:
-      - trtllm-gen kernel-hardcoded ceiling: 8192
+      - trtllm-gen kernel-hardcoded ceiling: 8192 (bounded by LSE softmax-stats
+        plus split-KV GMEM reduction scratch when LSE output is active)
       - cute-dsl dynamic workspace cap (via binary search, at most 8192)
 
-    With trtllm-gen listed the cap is 8192 whatever the cute-dsl cap is, so
-    the cute-dsl workspace search is skipped.
+    When trtllm-gen reaches the 8192 ceiling the cute-dsl workspace search is
+    skipped.
     """
-    if "trtllm-gen" in runner_names:
-        return _mla_decode_hybrid_buckets(_TRTLLM_GEN_MLA_MAX_BATCH)
+    workspace_bytes = workspace_buffer.numel() * workspace_buffer.element_size()
     cap = 0
+    if "trtllm-gen" in runner_names:
+        resolved_sm_count = sm_count
+        if lse_requested and resolved_sm_count is None and device.type == "cuda":
+            resolved_sm_count = get_device_sm_count(device)
+        trt_cap = _trtllm_gen_mla_max_supported_batch(
+            workspace_bytes=_trtllm_gen_usable_workspace_bytes(workspace_buffer),
+            q_len=q_len,
+            num_heads=num_heads,
+            sparse_mla_top_k=sparse_mla_top_k,
+            lse_requested=lse_requested,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            page_size=page_size,
+            max_seq_len=max_seq_len,
+            sm_count=0 if resolved_sm_count is None else resolved_sm_count,
+            q_dtype=q_dtype,
+            kv_dtype=kv_dtype,
+            out_dtype=out_dtype,
+        )
+        if trt_cap >= _TRTLLM_GEN_MLA_MAX_BATCH:
+            return _mla_decode_hybrid_buckets(_TRTLLM_GEN_MLA_MAX_BATCH)
+        cap = trt_cap
     if "cute-dsl" in runner_names:
         from ..cute_dsl.utils import get_num_sm
 
         cute_dsl_cap = _cute_dsl_max_supported_batch(
-            workspace_bytes=workspace_buffer.numel() * workspace_buffer.element_size(),
+            workspace_bytes=workspace_bytes,
             q_len=q_len,
             num_heads=num_heads,
             kv_lora_rank=kv_lora_rank,
@@ -5678,6 +5767,12 @@ def _build_mla_decode_tuning_config(
     enable_dcp: bool = False,
     cp_world: int = 1,
     cp_rank: int = 0,
+    lse_requested: bool = False,
+    sparse_mla_top_k: int = 0,
+    sm_count: Optional[int] = None,
+    qk_rope_head_dim: int = 64,
+    q_dtype: Optional[torch.dtype] = None,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> TuningConfig:
     """Reduce call args to the memoization key of ``_mla_decode_tuning_config``.
 
@@ -5693,6 +5788,7 @@ def _build_mla_decode_tuning_config(
     provisioned_max_seq_len = block_tables.shape[-1] * page_size
     profile_seq_len = min(max_seq_len, provisioned_max_seq_len)
     num_pages = kv_cache.shape[0]
+    resolved_q_dtype = kv_cache.dtype if q_dtype is None else q_dtype
 
     buckets = _compute_mla_decode_buckets(
         workspace_buffer,
@@ -5705,6 +5801,14 @@ def _build_mla_decode_tuning_config(
         cute_dsl_impl,
         sinks,
         enable_dcp,
+        lse_requested=lse_requested,
+        sparse_mla_top_k=sparse_mla_top_k,
+        sm_count=sm_count,
+        qk_rope_head_dim=qk_rope_head_dim,
+        page_size=page_size,
+        q_dtype=resolved_q_dtype,
+        kv_dtype=kv_cache.dtype,
+        out_dtype=out_dtype,
     )
 
     return _mla_decode_tuning_config(
@@ -6470,6 +6574,7 @@ def _mla_with_kv_cache_impl(
         if result is not None:
             return result
 
+    raw_sparse_mla_top_k_lens: Optional[torch.Tensor] = sparse_mla_top_k_lens
     if sparse_mla_top_k_lens is not None:
         if not is_nope_mla:
             raise ValueError(
@@ -6535,7 +6640,12 @@ def _mla_with_kv_cache_impl(
             num_heads_q=num_heads_q,
             block_size=block_size,
             has_var_q=cum_seq_lens_q is not None,
-            lse_requested=return_lse or lse is not None,
+            lse_requested=return_lse,
+            sparse_mla_top_k=sparse_mla_top_k,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            q_dtype=query.dtype,
+            kv_dtype=kv_cache.dtype,
         )
 
         if skip_softmax_threshold_scale_factor is not None and sparse_mla_top_k != 0:
@@ -6565,7 +6675,7 @@ def _mla_with_kv_cache_impl(
                 max_q_len,
                 enable_dcp,
                 cp_world,
-                return_lse or lse is not None,
+                return_lse,
             )
             kv_cache = _check_mla_functional_shape(
                 query,
@@ -6601,6 +6711,12 @@ def _mla_with_kv_cache_impl(
                         query.device,
                         "lse",
                     )
+                    if _has_overlapping_strides(lse):
+                        raise ValueError(
+                            "lse must not have overlapping or broadcast strides, "
+                            f"got shape={tuple(lse.shape)} and "
+                            f"strides={tuple(lse.stride())}."
+                        )
                     if _tensors_share_overlapping_memory(out, lse):
                         raise ValueError(
                             "out and lse must not share overlapping memory."
@@ -6646,6 +6762,15 @@ def _mla_with_kv_cache_impl(
                         workspace_buffer=workspace_buffer,
                         multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
                     )
+                if (
+                    raw_sparse_mla_top_k_lens is not None
+                    and _tensors_share_overlapping_memory(
+                        workspace_buffer, raw_sparse_mla_top_k_lens
+                    )
+                ):
+                    raise ValueError(
+                        "workspace_buffer and sparse_mla_top_k_lens must not share overlapping memory for trtllm-gen backend."
+                    )
             elif (
                 return_lse
                 and user_lse is not None
@@ -6674,6 +6799,18 @@ def _mla_with_kv_cache_impl(
                     enable_dcp=enable_dcp,
                     cp_world=cp_world,
                 )
+                if cute_dsl_reason is None and resolved_backend == "auto":
+                    if not out.is_contiguous():
+                        cute_dsl_reason = "cute-dsl backend requires contiguous out"
+                    elif return_lse and lse is not None and not lse.is_contiguous():
+                        cute_dsl_reason = "cute-dsl backend requires contiguous lse"
+                    elif return_lse and (
+                        cute_dsl_impl == "modular"
+                        or (cute_dsl_impl == "auto" and sinks is not None)
+                    ):
+                        cute_dsl_reason = (
+                            "modular cute-dsl backend does not support return_lse/lse"
+                        )
             # Batch ranges of the units for which the second selection stage
             # offers Cake (``_mla_cake_stage_two``); empty: no second stage.
             cake_batch_ranges: Tuple[Tuple[int, int], ...] = ()
@@ -6880,6 +7017,30 @@ def _mla_with_kv_cache_impl(
                 )
             )
 
+        # Empty uniform requests (B == 0 or Q == 0) must exit after input
+        # validation and before autotuning or native grid scheduling.
+        if query.size(0) == 0 or query.size(1) == 0:
+            if "trtllm-gen" in runner_names:
+                _validate_trtllm_gen_functional_inputs(
+                    query=query,
+                    num_tokens=0,
+                    kv_cache=kv_cache,
+                    workspace_buffer=workspace_buffer,
+                    block_tables=block_tables,
+                    seq_lens=seq_lens,
+                    batch_size=query.size(0),
+                    num_qo_heads=query.size(2),
+                    sinks=sinks,
+                    bmm1_scale=bmm1_scale,
+                    bmm2_scale=bmm2_scale,
+                    cum_seq_lens_q=None,
+                    sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+                    lse=lse if return_lse else None,
+                    sparse_mla_top_k=sparse_mla_top_k,
+                    out=out,
+                )
+            return (out, user_lse) if return_lse else out
+
         # A memoized decision builds only the runner it selects.
         built_names: Sequence[str] = runner_names
         if cake_decision is not None:
@@ -6959,7 +7120,15 @@ def _mla_with_kv_cache_impl(
 
         inputs = [query, block_tables, seq_lens, out]
         if sparse_mla_top_k_lens is not None:
-            inputs.append(sparse_mla_top_k_lens)
+            # Expose multi-query per-token lengths as [B, Q] so batch-dim
+            # sweeping yields [B_bucket, Q] during autotuning; the TRTLLM-GEN
+            # runner flattens it back to [B_bucket * Q] immediately before
+            # native dispatch. When Q == 1, [B] is already batch-indexed.
+            inputs.append(
+                sparse_mla_top_k_lens.reshape(query.size(0), query.size(1))
+                if query.size(1) > 1
+                else sparse_mla_top_k_lens
+            )
         elif enable_dcp:
             # The global causal bound varies with batch and must be synthesized
             # alongside the other batch-shaped tensors during autotuning.
@@ -7005,13 +7174,25 @@ def _mla_with_kv_cache_impl(
                 enable_dcp=enable_dcp,
                 cp_world=cp_world,
                 cp_rank=cp_rank,
+                lse_requested=return_lse,
+                sparse_mla_top_k=sparse_mla_top_k,
+                sm_count=sm_count,
+                qk_rope_head_dim=qk_rope_head_dim,
+                q_dtype=query.dtype,
+                out_dtype=out.dtype,
             )
-            runner, tactic = tuner.choose_one(
-                _MLA_DECODE_OP,
-                runners,
-                tuning_config,
-                inputs,
-            )
+            for candidate_runner in runners:
+                candidate_runner._in_mla_autotune = True
+            try:
+                runner, tactic = tuner.choose_one(
+                    _MLA_DECODE_OP,
+                    runners,
+                    tuning_config,
+                    inputs,
+                )
+            finally:
+                for candidate_runner in runners:
+                    candidate_runner._in_mla_autotune = False
             if cake_batch_ranges:
                 selected = (runner, tactic)
                 memoizable: Optional[List[Optional[tuple]]] = (
@@ -7080,6 +7261,12 @@ def _mla_with_kv_cache_impl(
     elif resolved_backend == "trtllm-gen":
         # Validate caller storage before acquiring the executable, preserving
         # public error ordering. The runner owns allocation when none is supplied.
+        if raw_sparse_mla_top_k_lens is not None and _tensors_share_overlapping_memory(
+            workspace_buffer, raw_sparse_mla_top_k_lens
+        ):
+            raise ValueError(
+                "workspace_buffer and sparse_mla_top_k_lens must not share overlapping memory for trtllm-gen backend."
+            )
         if multi_ctas_kv_counter_buffer is not None:
             multi_ctas_kv_counter_buffer = (
                 _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
@@ -7090,6 +7277,26 @@ def _mla_with_kv_cache_impl(
                     query.device,
                 )
             )
+        if query.size(0) == 0:
+            _validate_trtllm_gen_functional_inputs(
+                query=query,
+                num_tokens=0,
+                kv_cache=kv_cache,
+                workspace_buffer=workspace_buffer,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                batch_size=batch_size,
+                num_qo_heads=query.size(1),
+                sinks=sinks,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=bmm2_scale,
+                cum_seq_lens_q=cum_seq_lens_q,
+                sparse_mla_top_k_lens=sparse_mla_top_k_lens,
+                lse=None,
+                sparse_mla_top_k=sparse_mla_top_k,
+                out=out,
+            )
+            return out
         runner = _BatchMLAPagedAttentionTrtllmGenBackend.from_functional(
             kv_cache=kv_cache,
             workspace_buffer=workspace_buffer,

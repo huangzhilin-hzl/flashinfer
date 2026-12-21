@@ -322,6 +322,9 @@ struct TllmGenFmhaRunnerParams {
   int mHeadDimV;
   // Number of heads for Q and K/V.
   int mNumHeadsQ, mNumHeadsKv, mNumHeadsQPerKv;
+  // Optional logical Q head count written to lsePtr when mNumHeadsQ was internally padded (0 means
+  // mNumHeadsQ).
+  int mLogicalNumHeadsQ{0};
   // The batch size.
   int mBatchSize;
   // The max sequence length in the contiguous Kv cache.
