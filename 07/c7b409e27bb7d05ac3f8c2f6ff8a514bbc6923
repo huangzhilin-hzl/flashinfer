@@ -1,0 +1,19 @@
+csrc/trtllm_fmha_kernel_launcher.cu
+  s_411080fde20621::t_a070438c31d8c9 32-33,47-318,961-962,969-982,1214-1215,1222-1235,1460-1467,1478-1486,1757-1769,1840-2003,2010-2011
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "07c7b409e27bb7d05ac3f8c2f6ff8a514bbc6923",
+  "prompts": {},
+  "sessions": {
+    "s_411080fde20621": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2980a-b42b-7c30-ac73-6a16032d9a46",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
