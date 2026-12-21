@@ -1,0 +1,22 @@
+flashinfer/autotuner/autotuner.py
+  h_65d95dfcbf63bf 1361,1367,1369,1374,1377-1379,1384-1388,1402-1406,3738-3745,3749,3752-3777,3849-3857,4256-4264,4560-4563,4998,5097,5148
+flashinfer/mla/_batch_mla/_backends/cute_dsl_monolithic_backend.py
+  h_65d95dfcbf63bf 11,17,26,28,502-506,509-538,540-541,545
+flashinfer/mla/_core.py
+  h_65d95dfcbf63bf 19,4594-4599,4602-4639,4648-4655,4657-4658
+tests/attention/test_cute_dsl_mla_decode.py
+  h_65d95dfcbf63bf 2957,2990-3003,3005,3010-3014,3037
+tests/autotuner/test_autotune_cache_v2.py
+  h_65d95dfcbf63bf 1702-1861
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "24f841186f622aa7003d1a9d9f6bef23cd398a72",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
