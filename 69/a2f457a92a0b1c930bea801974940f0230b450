@@ -1,0 +1,65 @@
+tests/cpu/attention/test_sparse_mla_sm120_non_pow2_heads.py
+  h_65d95dfcbf63bf 1-394,400-484
+  s_045478afcd3144::t_3b050f8d07744f 395-399
+flashinfer/mla/_sparse_mla_sm120/_policy.py
+  h_65d95dfcbf63bf 648
+flashinfer/mla/_sparse_mla_sm120/_api.py
+  h_65d95dfcbf63bf 44-47,893
+tests/attention/test_sparse_mla_sm120_policy.py
+  h_65d95dfcbf63bf 90-91,100,768,784-797
+include/flashinfer/attention/sparse_mla_sm120/execution/attention_params.cuh
+  h_65d95dfcbf63bf 34
+csrc/sparse_mla_sm120/prefill_dispatch.cu
+  h_65d95dfcbf63bf 29,120
+include/flashinfer/attention/sparse_mla_sm120/kernels/cute_prefill/prefill_fp8.cuh
+  h_65d95dfcbf63bf 8,50-51,694-695,705-714,716-717,721,739-740,760-764
+tests/attention/test_sparse_mla_sm120_precision.py
+  h_65d95dfcbf63bf 173-176,178-192
+include/flashinfer/attention/sparse_mla_sm120/common/lse.cuh
+  h_65d95dfcbf63bf 7-8,17-86
+include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_common.cuh
+  h_65d95dfcbf63bf 132-145
+csrc/sparse_mla_sm120/attention_resolve.cu
+  h_65d95dfcbf63bf 83-84,204-205,209,223,229
+include/flashinfer/attention/sparse_mla_sm120/execution/attention_plan.h
+  h_65d95dfcbf63bf 50-61,65-81,92-96,202-216
+tests/attention/test_sparse_mla_sm120_runtime_heads_prefill.py
+  h_65d95dfcbf63bf 1-1056
+include/flashinfer/attention/sparse_mla_sm120/execution/prefill_launch.cuh
+  h_65d95dfcbf63bf 33-39,95-98,143-144,153-158,182-187,219-224,338-343,345-351,364-369,371-377
+flashinfer/mla/_sparse_mla_sm120/_prepared.py
+  h_65d95dfcbf63bf 6,21-155,656-672,850-859,873,937-945
+include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_sg.cuh
+  h_65d95dfcbf63bf 49,55,70-72,126-129,165,168,171,287-292,313-316,392,398,400-401,403-404,466-481,512,516,560-564,566-567,570-573,709,718,722,1027-1028,1054-1069,1115,1119,1132,1134-1135,1137-1138
+include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh
+  h_65d95dfcbf63bf 21,27,35-40,85-91,94-95,99-107,277,279-280,283,286-287,774,778-779,783-801,809-811,846,859,861-866
+include/flashinfer/attention/sparse_mla_sm120/execution/kernel_launch.cuh
+  h_65d95dfcbf63bf 21-23,27-29
+tests/attention/test_sparse_mla_sm120.py
+  h_65d95dfcbf63bf 4776-4777,4797,4801-4802,4887-4888
+tests/attention/test_sparse_mla_sm120_calibration.py
+  h_65d95dfcbf63bf 623-640
+flashinfer/mla/_core.py
+  h_65d95dfcbf63bf 1416,1418-1423,2308-2313
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "69a2f457a92a0b1c930bea801974940f0230b450",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  },
+  "sessions": {
+    "s_045478afcd3144": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2990c-aa56-7521-95d2-e55575d5f350",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
