@@ -1,0 +1,24 @@
+tests/attention/test_cute_dsl_mla_decode.py
+  h_65d95dfcbf63bf 2957,2990-3003,3005,3010-3014,3037
+flashinfer/mla/_batch_mla/_backends/cute_dsl_monolithic_backend.py
+  h_65d95dfcbf63bf 11,17,26,28,502-506,509-538,540-541,545
+flashinfer/mla/_core.py
+  h_65d95dfcbf63bf 19,4594-4599,4602-4639,4648-4655,4657-4658
+flashinfer/autotuner/autotuner.py
+  h_65d95dfcbf63bf 1361,1367,1369,1374,1377-1379,1384-1388,1402-1406,3755-3762,3766,3769-3794,3860-3868,4267-4275,4577-4580,5015,5114,5165
+  h_65d95dfcbf63bf 2446-2462,3823-3830,4542-4549
+tests/autotuner/test_autotune_cache_v2.py
+  h_65d95dfcbf63bf 1702-1760,1778-1829,1831-1845,1847-1855,1868,1871-1896
+  h_65d95dfcbf63bf 1761-1777,1830,1846,1856-1867,1869-1870
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "44e8d68c77221023d9c85dbdcf62b74e1c73ff73",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
