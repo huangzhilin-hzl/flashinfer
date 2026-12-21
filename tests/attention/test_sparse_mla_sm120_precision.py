@@ -170,10 +170,26 @@ def test_precision_no_prefill_fallback(precision):
         kv_scale_format="ue8m0_g32", extra_kv_fp4=True, compute_precision=precision
     )
     q = q[:1].expand(65, -1, -1).contiguous()
+    # Ragged topk=100 (not a multiple of 64) is served by BF16 prefill but
+    # rejected by FP8 prefill; explicit compute_precision="fp8" must raise
+    # rather than silently falling back to BF16 prefill.
+    ragged_idx = idx[:1, :100].expand(65, -1).contiguous()
     with pytest.raises(ValueError, match="prefill.*heads"):
-        wrapper.run(
-            q, main, idx[:1].expand(65, -1).contiguous(), torch.empty_like(q), 512**-0.5
-        )
+        wrapper.run(q, main, ragged_idx, torch.empty_like(q), 512**-0.5)
+
+
+def test_precision_fp8_prefill_runtime_heads():
+    q, main, idx, kwargs, _ = inputs(heads=13)
+    wrapper = SparseMLASm120Wrapper(
+        kv_scale_format="ue8m0_g32", compute_precision="fp8"
+    )
+    q65 = q[:1].expand(65, -1, -1).contiguous()
+    idx65 = idx[:1].expand(65, -1).contiguous()
+    out = torch.empty_like(q65)
+    lse = wrapper.run(q65, main, idx65, out, 512**-0.5, return_lse=True)
+    ref, rlse = _ref_sparse_attn(q65, dequantize_kv_dsv4_1(main), idx65, 512**-0.5, 512)
+    torch.testing.assert_close(out, ref, atol=0.05, rtol=0.05)
+    torch.testing.assert_close(lse, rlse, atol=0.02, rtol=0.02)
 
 
 @pytest.mark.parametrize("mixed", [None, False, True])

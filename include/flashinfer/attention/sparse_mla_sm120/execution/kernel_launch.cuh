@@ -18,11 +18,15 @@ cudaError_t configure_dynamic_smem_per_device(Kernel kernel, size_t smem_bytes,
   const cudaError_t device_error = cudaGetDevice(&device);
   if (device_error != cudaSuccess) return device_error;
   const bool cacheable_device = device >= 0 && device < kMaxCachedCudaDevices;
-  if (cacheable_device && configured[device]) return cudaSuccess;
+  if (cacheable_device && __atomic_load_n(&configured[device], __ATOMIC_ACQUIRE)) {
+    return cudaSuccess;
+  }
 
   const cudaError_t rc = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                               static_cast<int>(smem_bytes));
-  if (rc == cudaSuccess && cacheable_device) configured[device] = true;
+  if (rc == cudaSuccess && cacheable_device) {
+    __atomic_store_n(&configured[device], true, __ATOMIC_RELEASE);
+  }
   return rc;
 }
 

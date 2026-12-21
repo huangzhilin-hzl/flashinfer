@@ -645,7 +645,7 @@ def plan(
             selected = KernelVariant.DECODE_SPLITK if eligible_decode else pf
             if selected is None:
                 raise ValueError(
-                    "FP8 prefill requires heads in {8,16,32,64}, topk multiple of 64 and positive PBS"
+                    "FP8 prefill requires 1 <= heads <= 128, topk multiple of 64 and positive PBS"
                 )
         key = (
             compute_precision,

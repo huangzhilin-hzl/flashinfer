@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import functools
 import math
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 
@@ -16,6 +16,160 @@ from ._execution import (
     get_sparse_mla_sm120_module,
     resolve_attention,
 )
+
+
+def _coalesce_tensor_axes(
+    tensor: torch.Tensor,
+) -> Tuple[int, int, List[Tuple[int, int]], List[int]]:
+    elem = tensor.element_size()
+    base = tensor.data_ptr()
+    axes: List[Tuple[int, int]] = []
+    for sz, st in zip(tensor.shape, tensor.stride(), strict=True):
+        if sz <= 1 or st == 0:
+            continue
+        st_bytes = st * elem
+        if st_bytes < 0:
+            base += (sz - 1) * st_bytes
+            st_bytes = -st_bytes
+        axes.append((st_bytes, sz))
+    axes.sort(key=lambda pair: pair[0])
+    block = elem
+    rem: List[Tuple[int, int]] = []
+    for st_bytes, sz in axes:
+        if not rem and st_bytes == block:
+            block *= sz
+        elif rem and st_bytes == rem[-1][0] * rem[-1][1]:
+            rem[-1] = (rem[-1][0], rem[-1][1] * sz)
+        else:
+            rem.append((st_bytes, sz))
+    rem.reverse()
+    sub_span = [block] * (len(rem) + 1)
+    for i in range(len(rem) - 1, -1, -1):
+        st_bytes, sz = rem[i]
+        sub_span[i] = (sz - 1) * st_bytes + sub_span[i + 1]
+    return base, block, rem, sub_span
+
+
+def _range_overlaps_coalesced(
+    s_lo: int,
+    s_hi: int,
+    base: int,
+    rem: List[Tuple[int, int]],
+    sub_span: List[int],
+) -> bool:
+    if s_hi <= base or base + sub_span[0] <= s_lo:
+        return False
+    n = len(rem)
+    if n == 0:
+        return True
+    visits = 0
+
+    def _visit(depth: int, cur: int) -> bool:
+        nonlocal visits
+        visits += 1
+        if visits > 65536:
+            return True
+        if cur >= s_hi or cur + sub_span[depth] <= s_lo:
+            return False
+        if depth == n:
+            return True
+        st, sz = rem[depth]
+        child_span = sub_span[depth + 1]
+        lo = max(0, (s_lo - cur - child_span) // st + 1)
+        hi = min(sz - 1, (s_hi - 1 - cur) // st)
+        return any(_visit(depth + 1, cur + idx * st) for idx in range(lo, hi + 1))
+
+    return _visit(0, base)
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device or a.numel() == 0 or b.numel() == 0:
+        return False
+    a_base, a_block, a_rem, a_spans = _coalesce_tensor_axes(a)
+    b_base, b_block, b_rem, b_spans = _coalesce_tensor_axes(b)
+    a_lo, a_hi = a_base, a_base + a_spans[0]
+    b_lo, b_hi = b_base, b_base + b_spans[0]
+    if a_hi <= b_lo or b_hi <= a_lo:
+        return False
+    if a_rem or b_rem:
+        g = math.gcd(*(st for st, _ in a_rem), *(st for st, _ in b_rem))
+        r = (a_base - b_base) % g
+        if r >= b_block and g - r >= a_block:
+            return False
+    if math.prod(sz for _, sz in a_rem) > math.prod(sz for _, sz in b_rem):
+        (
+            a_base,
+            a_block,
+            a_rem,
+            a_spans,
+            a_lo,
+            a_hi,
+            b_base,
+            b_block,
+            b_rem,
+            b_spans,
+            b_lo,
+            b_hi,
+        ) = (
+            b_base,
+            b_block,
+            b_rem,
+            b_spans,
+            b_lo,
+            b_hi,
+            a_base,
+            a_block,
+            a_rem,
+            a_spans,
+            a_lo,
+            a_hi,
+        )
+    if not a_rem:
+        return _range_overlaps_coalesced(a_lo, a_hi, b_base, b_rem, b_spans)
+    n_a = len(a_rem)
+    visited = 0
+
+    def _walk_a(depth: int, cur: int) -> bool:
+        nonlocal visited
+        if cur >= b_hi or cur + a_spans[depth] <= b_lo:
+            return False
+        if depth == n_a:
+            visited += 1
+            if visited > 65536:
+                return True
+            return _range_overlaps_coalesced(cur, cur + a_block, b_base, b_rem, b_spans)
+        st, sz = a_rem[depth]
+        child_span = a_spans[depth + 1]
+        lo = max(0, (b_lo - cur - child_span) // st + 1)
+        hi = min(sz - 1, (b_hi - 1 - cur) // st)
+        return any(_walk_a(depth + 1, cur + idx * st) for idx in range(lo, hi + 1))
+
+    return _walk_a(0, a_base)
+
+
+def _active_scratch_view(
+    buf: Optional[torch.Tensor],
+    req_spec: Tuple[Tuple[int, ...], torch.dtype, int, int],
+) -> Optional[torch.Tensor]:
+    need_bytes = req_spec[2]
+    if buf is None or need_bytes <= 0:
+        return None
+    if buf.is_contiguous():
+        return buf.reshape(-1).view(torch.uint8)[:need_bytes]
+    return buf
+
+
+def _check_sink_no_alias(
+    sink: Optional[torch.Tensor],
+    targets: Tuple[Tuple[str, Optional[torch.Tensor]], ...],
+) -> None:
+    if sink is None:
+        return
+    for name, target in targets:
+        if target is not None and _tensors_overlap(sink, target):
+            raise ValueError(
+                f"sink must not share overlapping memory with {name} for SM120 sparse MLA."
+            )
 
 
 def _workspace_tensor_view(
@@ -518,6 +672,25 @@ def wrapper_run(
     )
     wrapper._prepared_calls[key] = current
     result_lse = out_lse[:t, :h] if out_lse is not None else current.lse
+    active_mid_out = _active_scratch_view(mid_out, current.workspace[0])
+    active_mid_lse = _active_scratch_view(mid_lse, current.workspace[1])
+    alias_targets = (
+        (
+            ("output", mega[2]),
+            ("output_scales", mega[3]),
+            ("lse", result_lse),
+            ("mid_out", active_mid_out),
+            ("mid_lse", active_mid_lse),
+        )
+        if mega is not None
+        else (
+            ("output", output),
+            ("lse", result_lse),
+            ("mid_out", active_mid_out),
+            ("mid_lse", active_mid_lse),
+        )
+    )
+    _check_sink_no_alias(attn_sink, alias_targets)
     if mega is not None:
         module = get_sparse_mla_sm120_module()
         execute = (
@@ -695,6 +868,16 @@ def caller_run(
         mid, mlse = output, output.view(torch.float32)
     # inspect accepts a capacity LSE view but execute requires the exact
     # [T, H] shape; slice caller buffers like the wrapper does.
+    result_lse = lse[: q.shape[0], : q.shape[1]]
+    _check_sink_no_alias(
+        sink,
+        (
+            ("output", output),
+            ("lse", result_lse),
+            ("mid_out", _active_scratch_view(mid, current.workspace[0])),
+            ("mid_lse", _active_scratch_view(mlse, current.workspace[1])),
+        ),
+    )
     current.execute(
         q,
         cache,
@@ -708,7 +891,7 @@ def caller_run(
         extra_lengths,
         mid,
         mlse,
-        lse[: q.shape[0], : q.shape[1]],
+        result_lse,
         lse_scale,
     )
 
@@ -772,6 +955,15 @@ def functional_run(
     # inspect accepts a capacity LSE view but execute requires the exact
     # [T, H] shape; slice caller buffers like the wrapper does.
     result = lse[: q.shape[0], : q.shape[1]] if lse is not None else views[2]
+    _check_sink_no_alias(
+        sink,
+        (
+            ("output", output),
+            ("lse", result),
+            ("mid_out", _active_scratch_view(mid, current.workspace[0])),
+            ("mid_lse", _active_scratch_view(mlse, current.workspace[1])),
+        ),
+    )
     current.execute(
         q,
         cache,
