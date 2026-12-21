@@ -29,6 +29,8 @@
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "tvm/ffi/error.h"
 #include "tvm_ffi_utils.h"
@@ -41,6 +43,278 @@ namespace flashinfer {
 namespace {
 
 constexpr int32_t kDsv4SparseMlaSlidingWindowTopK = 128;
+
+inline void* tensor_effective_data_ptr(TensorView const& t) {
+  return static_cast<void*>(static_cast<char*>(t.data_ptr()) + t.byte_offset());
+}
+
+inline __int128 floor_div_i128(__int128 a, __int128 b) {
+  __int128 q = a / b;
+  __int128 r = a % b;
+  return (r < 0) ? (q - 1) : q;
+}
+
+bool tensor_views_overlap(TensorView const& a, TensorView const& b) {
+  if (a.device().device_type != b.device().device_type ||
+      a.device().device_id != b.device().device_id) {
+    return false;
+  }
+  auto compute_bounds = [](TensorView const& t, __int128& out_lo, __int128& out_hi,
+                           __int128& out_elem) -> bool {
+    int64_t const elem = (static_cast<int64_t>(t.dtype().bits) * t.dtype().lanes + 7) / 8;
+    if (elem <= 0) {
+      return false;
+    }
+    __int128 neg_span = 0;
+    __int128 pos_span = 0;
+    for (int d = 0; d < t.ndim(); ++d) {
+      int64_t const sz = t.size(d);
+      if (sz <= 0) {
+        return false;
+      }
+      if (sz > 1) {
+        __int128 const delta = static_cast<__int128>(sz - 1) * t.stride(d) * elem;
+        if (delta < 0) {
+          neg_span += delta;
+        } else {
+          pos_span += delta;
+        }
+      }
+    }
+    __int128 const base =
+        static_cast<__int128>(reinterpret_cast<uintptr_t>(tensor_effective_data_ptr(t)));
+    out_lo = base + neg_span;
+    out_hi = base + pos_span + elem;
+    out_elem = elem;
+    return true;
+  };
+
+  __int128 a_lo = 0, a_hi = 0, a_elem = 0;
+  __int128 b_lo = 0, b_hi = 0, b_elem = 0;
+  if (!compute_bounds(a, a_lo, a_hi, a_elem) || !compute_bounds(b, b_lo, b_hi, b_elem)) {
+    return false;
+  }
+  if (a_hi <= b_lo || b_hi <= a_lo) {
+    return false;
+  }
+
+  struct Axis {
+    __int128 stride;
+    int64_t size;
+  };
+  auto coalesce_axes = [](TensorView const& t, __int128 elem, __int128& out_base,
+                          __int128& out_block, std::vector<Axis>& out_axes) {
+    out_base = static_cast<__int128>(reinterpret_cast<uintptr_t>(tensor_effective_data_ptr(t)));
+    std::vector<Axis> axes;
+    axes.reserve(static_cast<size_t>(t.ndim()));
+    for (int d = 0; d < t.ndim(); ++d) {
+      int64_t const sz = t.size(d);
+      int64_t const st = t.stride(d);
+      if (sz <= 1 || st == 0) {
+        continue;
+      }
+      __int128 st_bytes = static_cast<__int128>(st) * elem;
+      if (st_bytes < 0) {
+        out_base += static_cast<__int128>(sz - 1) * st_bytes;
+        st_bytes = -st_bytes;
+      }
+      axes.push_back(Axis{st_bytes, sz});
+    }
+    std::sort(axes.begin(), axes.end(),
+              [](Axis const& lhs, Axis const& rhs) { return lhs.stride < rhs.stride; });
+    out_block = elem;
+    out_axes.clear();
+    for (Axis const& ax : axes) {
+      if (ax.stride == out_block) {
+        out_block *= ax.size;
+      } else {
+        out_axes.push_back(ax);
+      }
+    }
+    std::reverse(out_axes.begin(), out_axes.end());
+  };
+
+  __int128 base_a = 0, block_a = 0;
+  __int128 base_b = 0, block_b = 0;
+  std::vector<Axis> axes_a, axes_b;
+  coalesce_axes(a, a_elem, base_a, block_a, axes_a);
+  coalesce_axes(b, b_elem, base_b, block_b, axes_b);
+  if (axes_a.empty() && axes_b.empty()) {
+    return true;
+  }
+
+  auto axis_block_count = [](std::vector<Axis> const& axes_desc) -> __int128 {
+    __int128 total = 1;
+    for (Axis const& ax : axes_desc) {
+      if (total > static_cast<__int128>(1) << 62) {
+        return total;
+      }
+      total *= static_cast<__int128>(ax.size);
+    }
+    return total;
+  };
+  if (axis_block_count(axes_a) > axis_block_count(axes_b)) {
+    std::swap(base_a, base_b);
+    std::swap(block_a, block_b);
+    std::swap(axes_a, axes_b);
+    std::swap(a_lo, b_lo);
+    std::swap(a_hi, b_hi);
+  }
+
+  constexpr size_t kMaxIntervals = 8192;
+  auto build_intervals = [](__int128 base, __int128 block_bytes, std::vector<Axis> const& axes_desc,
+                            __int128 clip_lo, __int128 clip_hi,
+                            std::vector<std::pair<__int128, __int128>>& out) -> bool {
+    size_t const n = axes_desc.size();
+    std::vector<__int128> rem_spans(n, 0);
+    __int128 acc = 0;
+    for (size_t i = n; i-- > 0;) {
+      rem_spans[i] = acc;
+      acc += static_cast<__int128>(axes_desc[i].size - 1) * axes_desc[i].stride;
+    }
+    out.clear();
+    auto visit = [&](auto&& self, size_t depth, __int128 cur_base) -> bool {
+      if (depth == n) {
+        __int128 const end = cur_base + block_bytes;
+        if (cur_base < clip_hi && end > clip_lo) {
+          out.emplace_back(cur_base, end);
+          if (out.size() > kMaxIntervals) {
+            return false;
+          }
+        }
+        return true;
+      }
+      __int128 const st = axes_desc[depth].stride;
+      int64_t const sz = axes_desc[depth].size;
+      __int128 const inner_hi = rem_spans[depth] + block_bytes;
+      __int128 const idx_lo_raw = floor_div_i128(clip_lo - cur_base - inner_hi, st) + 1;
+      __int128 const idx_hi_raw = floor_div_i128(clip_hi - 1 - cur_base, st);
+      int64_t const idx_lo =
+          idx_lo_raw <= 0 ? 0 : (idx_lo_raw >= sz ? sz : static_cast<int64_t>(idx_lo_raw));
+      int64_t const idx_hi =
+          idx_hi_raw < 0 ? -1 : (idx_hi_raw >= sz ? sz - 1 : static_cast<int64_t>(idx_hi_raw));
+      for (int64_t idx = idx_lo; idx <= idx_hi; ++idx) {
+        if (!self(self, depth + 1, cur_base + static_cast<__int128>(idx) * st)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (!visit(visit, 0, base)) {
+      return false;
+    }
+    if (out.empty()) {
+      return true;
+    }
+    std::sort(out.begin(), out.end());
+    size_t write_idx = 0;
+    for (size_t i = 1; i < out.size(); ++i) {
+      if (out[i].first <= out[write_idx].second) {
+        if (out[i].second > out[write_idx].second) {
+          out[write_idx].second = out[i].second;
+        }
+      } else {
+        out[++write_idx] = out[i];
+      }
+    }
+    out.resize(write_idx + 1);
+    return true;
+  };
+
+  std::vector<std::pair<__int128, __int128>> ia;
+  if (!build_intervals(base_a, block_a, axes_a, b_lo, b_hi, ia)) {
+    return true;
+  }
+  if (ia.empty()) {
+    return false;
+  }
+
+  size_t const n_b = axes_b.size();
+  std::vector<__int128> subtree_spans(n_b + 1, block_b);
+  for (size_t d = n_b; d-- > 0;) {
+    subtree_spans[d] =
+        static_cast<__int128>(axes_b[d].size - 1) * axes_b[d].stride + subtree_spans[d + 1];
+  }
+
+  auto first_end_gt = [&](size_t lo, size_t hi, __int128 val) -> size_t {
+    return static_cast<size_t>(
+        std::upper_bound(
+            ia.begin() + static_cast<ptrdiff_t>(lo), ia.begin() + static_cast<ptrdiff_t>(hi), val,
+            [](__int128 v, std::pair<__int128, __int128> const& seg) { return v < seg.second; }) -
+        ia.begin());
+  };
+  auto first_start_ge = [&](size_t lo, size_t hi, __int128 val) -> size_t {
+    return static_cast<size_t>(
+        std::lower_bound(
+            ia.begin() + static_cast<ptrdiff_t>(lo), ia.begin() + static_cast<ptrdiff_t>(hi), val,
+            [](std::pair<__int128, __int128> const& seg, __int128 v) { return seg.first < v; }) -
+        ia.begin());
+  };
+
+  constexpr size_t kMaxVisits = 65536;
+  size_t visits = 0;
+  auto intersects_b = [&](auto&& self, size_t depth, __int128 cur_base, size_t lo_idx,
+                          size_t hi_idx) -> bool {
+    if (++visits > kMaxVisits) {
+      return true;
+    }
+    __int128 const node_hi = cur_base + subtree_spans[depth];
+    lo_idx = first_end_gt(lo_idx, hi_idx, cur_base);
+    hi_idx = first_start_ge(lo_idx, hi_idx, node_hi);
+    if (lo_idx >= hi_idx) {
+      return false;
+    }
+    if (depth == n_b) {
+      return true;
+    }
+    __int128 const st = axes_b[depth].stride;
+    int64_t const sz = axes_b[depth].size;
+    __int128 const child_span = subtree_spans[depth + 1];
+    __int128 const idx_lo_raw = floor_div_i128(ia[lo_idx].first - cur_base - child_span, st) + 1;
+    __int128 const idx_hi_raw = floor_div_i128(ia[hi_idx - 1].second - 1 - cur_base, st);
+    int64_t idx = idx_lo_raw <= 0 ? 0 : (idx_lo_raw >= sz ? sz : static_cast<int64_t>(idx_lo_raw));
+    int64_t const idx_max =
+        idx_hi_raw < 0 ? -1 : (idx_hi_raw >= sz ? sz - 1 : static_cast<int64_t>(idx_hi_raw));
+    size_t k = lo_idx;
+    while (idx <= idx_max) {
+      __int128 const c_lo = cur_base + static_cast<__int128>(idx) * st;
+      k = first_end_gt(k, hi_idx, c_lo);
+      if (k >= hi_idx) {
+        break;
+      }
+      __int128 const c_hi = c_lo + child_span;
+      if (ia[k].first >= c_hi) {
+        __int128 const next_raw = floor_div_i128(ia[k].first - cur_base - child_span, st) + 1;
+        idx = (next_raw > idx) ? (next_raw >= sz ? sz : static_cast<int64_t>(next_raw)) : (idx + 1);
+        continue;
+      }
+      size_t const k_end = first_start_ge(k + 1, hi_idx, c_hi);
+      if (self(self, depth + 1, c_lo, k, k_end)) {
+        return true;
+      }
+      ++idx;
+    }
+    return false;
+  };
+  return intersects_b(intersects_b, 0, base_b, 0, ia.size());
+}
+
+float* validate_and_get_attention_sinks_ptr(Optional<TensorView> const& attention_sinks,
+                                            TensorView const& query, int64_t num_qo_heads) {
+  if (!attention_sinks.has_value()) {
+    return nullptr;
+  }
+  auto const& sinks = attention_sinks.value();
+  TVM_FFI_ICHECK_EQ(sinks.dtype(), dl_float32) << "attention_sinks must be a float tensor";
+  TVM_FFI_ICHECK_EQ(sinks.ndim(), 1) << "attention_sinks must be a 1D tensor";
+  TVM_FFI_ICHECK_EQ(sinks.size(0), num_qo_heads) << "attention_sinks must have length num_qo_heads";
+  TVM_FFI_ICHECK_EQ(sinks.device().device_type, query.device().device_type)
+      << "attention_sinks must be on the same device as query";
+  TVM_FFI_ICHECK_EQ(sinks.device().device_id, query.device().device_id)
+      << "attention_sinks must be on the same device as query";
+  TVM_FFI_ICHECK(sinks.IsContiguous()) << "attention_sinks must be contiguous";
+  return static_cast<float*>(sinks.data_ptr());
+}
 
 __global__ void RemapDsv4SparseMlaIndicesKernel(int32_t const* input, int32_t* output,
                                                 int64_t num_indices, int32_t sparse_mla_top_k,
@@ -229,6 +503,12 @@ void trtllm_paged_attention_launcher(
   if (is_causal && window_left >= 0 && window_right == -1) {
     window_right = 0;
   }
+  if (num_qo_heads <= 0 || num_kv_heads <= 0) {
+    std::ostringstream err_msg;
+    err_msg << "num_qo_heads and num_kv_heads must be positive, got num_kv_heads: " << num_kv_heads
+            << " and num_qo_heads: " << num_qo_heads;
+    FLASHINFER_ERROR(err_msg.str());
+  }
   if (num_qo_heads % num_kv_heads != 0) {
     std::ostringstream err_msg;
     err_msg << "num_qo_heads must be a multiple of num_kv_heads, got num_kv_heads: " << num_kv_heads
@@ -345,7 +625,17 @@ void trtllm_paged_attention_launcher(
           : (sparse_mla_top_k_lens != nullptr ? TrtllmGenSparseMlaType::DynamicTokenSparse
                                               : TrtllmGenSparseMlaType::StaticTokenSparse);
   runner_params.mSparseMlaTopK = sparse_mla_top_k;
+  if (sparse_mla_top_k > 0 && batch_size > 0 && sum_seq_q > 0) {
+    TVM_FFI_CHECK(
+        block_tables != nullptr && reinterpret_cast<std::uintptr_t>(block_tables) % 16 == 0,
+        ValueError)
+        << "sparse MLA block_tables must be non-null and 16-byte aligned";
+  }
   bool const is_mla_decode = runner_params.isMla();
+  if (is_mla_decode) {
+    TVM_FFI_CHECK(num_kv_heads == 1, ValueError)
+        << "MLA attention requires num_kv_heads == 1, got " << num_kv_heads;
+  }
   runner_params.sparseMlaTopKLensPtr = sparse_mla_top_k_lens;
   runner_params.mHasSlidingWindowKvPool = has_sliding_window_kv_pool;
   // Static token-sparse MQA: one-token pages and one CTA per query token holding all its heads.
@@ -575,6 +865,14 @@ void trtllm_paged_attention_decode(
   for (int i = 0; i < key_cache.ndim(); i++) {
     TVM_FFI_ICHECK_EQ(key_cache.size(i), value_cache.size(i));
   }
+  TVM_FFI_ICHECK_EQ(key_cache.device().device_type, query.device().device_type)
+      << "key_cache must be on the same device as query";
+  TVM_FFI_ICHECK_EQ(key_cache.device().device_id, query.device().device_id)
+      << "key_cache must be on the same device as query";
+  TVM_FFI_ICHECK_EQ(value_cache.device().device_type, query.device().device_type)
+      << "value_cache must be on the same device as query";
+  TVM_FFI_ICHECK_EQ(value_cache.device().device_id, query.device().device_id)
+      << "value_cache must be on the same device as query";
   auto o_data_type = dl_dtype_to_tllm_data_type(out.dtype());
   int sum_seq_q = query.size(0);
   int num_qo_heads = query.size(1);
@@ -613,6 +911,21 @@ void trtllm_paged_attention_decode(
   int kv_stride_batch = key_cache.stride(0) * stride_idx_factor;         // batch
 
   // Query stride: [num_tokens, num_heads, head_dim]
+  TVM_FFI_ICHECK_EQ(query.stride(-1), 1) << "query must have unit innermost stride";
+  TVM_FFI_ICHECK_EQ(key_cache.stride(-1), 1) << "key_cache must have unit innermost stride";
+  TVM_FFI_ICHECK_EQ(value_cache.stride(-1), 1) << "value_cache must have unit innermost stride";
+  TVM_FFI_ICHECK(block_tables.IsContiguous()) << "block_tables must be contiguous";
+  if (sparse_mla_top_k > 0 && block_tables.numel() > 0) {
+    TVM_FFI_ICHECK(reinterpret_cast<std::uintptr_t>(block_tables.data_ptr()) % 16 == 0)
+        << "sparse MLA block_tables must be 16-byte aligned";
+  }
+  TVM_FFI_ICHECK(seq_lens.IsContiguous()) << "seq_lens must be contiguous";
+  if (cum_seq_lens_q.has_value()) {
+    TVM_FFI_ICHECK(cum_seq_lens_q.value().IsContiguous()) << "cum_seq_lens_q must be contiguous";
+  }
+  if (sparse_mla_top_k > 0 || head_dim_v != head_dim_o) {
+    TVM_FFI_ICHECK(out.IsContiguous()) << "MLA output tensor must be contiguous";
+  }
   int q_stride_tokens = query.stride(0);  // stride between tokens
   int q_stride_heads = query.stride(1);   // stride between heads
 
@@ -645,17 +958,27 @@ void trtllm_paged_attention_decode(
   void* output_sf_ptr =
       out_scale_factor.has_value() ? out_scale_factor.value().data_ptr() : nullptr;
 
-  float* attention_sinks_ptr = nullptr;
-  if (attention_sinks.has_value()) {
-    TVM_FFI_ICHECK_EQ(attention_sinks.value().dtype(), dl_float32)
-        << "attention_sinks must be a float tensor";
-    attention_sinks_ptr = static_cast<float*>(attention_sinks.value().data_ptr());
-  }
+  float* attention_sinks_ptr =
+      validate_and_get_attention_sinks_ptr(attention_sinks, query, num_qo_heads);
   float* lse_ptr = nullptr;
   if (lse.has_value()) {
     TVM_FFI_ICHECK_EQ(lse.value().dtype(), dl_float32) << "lse must be a float32 tensor";
     TVM_FFI_ICHECK_EQ(lse.value().ndim(), 2) << "lse must be a 2D tensor";
     lse_ptr = static_cast<float*>(lse.value().data_ptr());
+  }
+  if (attention_sinks.has_value()) {
+    auto const& sinks_tv = attention_sinks.value();
+    TVM_FFI_CHECK(!tensor_views_overlap(sinks_tv, out),
+                  "sinks and out must not share overlapping memory for trtllm-gen backend");
+    if (out_scale_factor.has_value()) {
+      TVM_FFI_CHECK(
+          !tensor_views_overlap(sinks_tv, out_scale_factor.value()),
+          "sinks and out_scale_factor must not share overlapping memory for trtllm-gen backend");
+    }
+    if (lse.has_value()) {
+      TVM_FFI_CHECK(!tensor_views_overlap(sinks_tv, lse.value()),
+                    "sinks and lse must not share overlapping memory for trtllm-gen backend");
+    }
   }
   int* sparse_mla_top_k_lens_ptr = nullptr;
   if (sparse_mla_top_k_lens.has_value()) {
@@ -888,17 +1211,27 @@ void trtllm_paged_attention_context(
   void* output_sf_ptr =
       out_scale_factor.has_value() ? out_scale_factor.value().data_ptr() : nullptr;
 
-  float* attention_sinks_ptr = nullptr;
-  if (attention_sinks.has_value()) {
-    TVM_FFI_ICHECK_EQ(attention_sinks.value().dtype(), dl_float32)
-        << "attention_sinks must be a float tensor";
-    attention_sinks_ptr = static_cast<float*>(attention_sinks.value().data_ptr());
-  }
+  float* attention_sinks_ptr =
+      validate_and_get_attention_sinks_ptr(attention_sinks, query, num_qo_heads);
   float* lse_ptr = nullptr;
   if (lse.has_value()) {
     TVM_FFI_ICHECK_EQ(lse.value().dtype(), dl_float32) << "lse must be a float32 tensor";
     TVM_FFI_ICHECK_EQ(lse.value().ndim(), 2) << "lse must be a 2D tensor";
     lse_ptr = static_cast<float*>(lse.value().data_ptr());
+  }
+  if (attention_sinks.has_value()) {
+    auto const& sinks_tv = attention_sinks.value();
+    TVM_FFI_CHECK(!tensor_views_overlap(sinks_tv, out),
+                  "sinks and out must not share overlapping memory for trtllm-gen backend");
+    if (out_scale_factor.has_value()) {
+      TVM_FFI_CHECK(
+          !tensor_views_overlap(sinks_tv, out_scale_factor.value()),
+          "sinks and out_scale_factor must not share overlapping memory for trtllm-gen backend");
+    }
+    if (lse.has_value()) {
+      TVM_FFI_CHECK(!tensor_views_overlap(sinks_tv, lse.value()),
+                    "sinks and lse must not share overlapping memory for trtllm-gen backend");
+    }
   }
 
   auto maybe_bmm1_scale_value = bmm1_scale.as<double>();
@@ -998,6 +1331,12 @@ void trtllm_ragged_attention_launcher(
   int64_t const window_right = is_causal && window_left >= 0 ? 0 : -1;
   validateTrtllmGenWindowConfig(is_causal, window_left, window_right,
                                 /*has_variable_window=*/false);
+  if (num_qo_heads <= 0 || num_kv_heads <= 0) {
+    std::ostringstream err_msg;
+    err_msg << "num_qo_heads and num_kv_heads must be positive, got num_kv_heads: " << num_kv_heads
+            << " and num_qo_heads: " << num_qo_heads;
+    FLASHINFER_ERROR(err_msg.str());
+  }
   if (num_qo_heads % num_kv_heads != 0) {
     std::ostringstream err_msg;
     err_msg << "num_qo_heads must be a multiple of num_kv_heads, got num_kv_heads: " << num_kv_heads
@@ -1118,12 +1457,14 @@ void trtllm_ragged_attention(
     Optional<TensorView> sage_attn_sfs_p, Optional<TensorView> sage_attn_sfs_v,
     int64_t num_elts_per_sage_attn_blk_q, int64_t num_elts_per_sage_attn_blk_k,
     int64_t num_elts_per_sage_attn_blk_p, int64_t num_elts_per_sage_attn_blk_v) {
-  float* attention_sinks_ptr = nullptr;
-  if (attention_sinks.has_value()) {
-    TVM_FFI_ICHECK_EQ(attention_sinks.value().dtype(), dl_float32)
-        << "attention_sinks must be a float tensor";
-    attention_sinks_ptr = static_cast<float*>(attention_sinks.value().data_ptr());
-  }
+  TVM_FFI_ICHECK_EQ(out.ndim(), 3) << "out must be a 3D tensor";
+  TVM_FFI_ICHECK_EQ(query.ndim(), 3) << "query must be a 3D tensor";
+  TVM_FFI_ICHECK_EQ(key.ndim(), 3) << "key must be a 3D tensor";
+  TVM_FFI_ICHECK_EQ(value.ndim(), 3) << "value must be a 3D tensor";
+
+  int num_qo_heads = query.size(1);
+  float* attention_sinks_ptr =
+      validate_and_get_attention_sinks_ptr(attention_sinks, query, num_qo_heads);
   float* lse_ptr = nullptr;
   int64_t lse_stride_tokens = 0;
   int64_t lse_stride_heads = 0;
@@ -1134,17 +1475,21 @@ void trtllm_ragged_attention(
     lse_stride_tokens = lse.value().stride(0);
     lse_stride_heads = lse.value().stride(1);
   }
-  TVM_FFI_ICHECK_EQ(out.ndim(), 3) << "out must be a 3D tensor";
-  TVM_FFI_ICHECK_EQ(query.ndim(), 3) << "query must be a 3D tensor";
-  TVM_FFI_ICHECK_EQ(key.ndim(), 3) << "key must be a 3D tensor";
-  TVM_FFI_ICHECK_EQ(value.ndim(), 3) << "value must be a 3D tensor";
+  if (attention_sinks.has_value()) {
+    auto const& sinks_tv = attention_sinks.value();
+    TVM_FFI_CHECK(!tensor_views_overlap(sinks_tv, out),
+                  "sinks and out must not share overlapping memory for trtllm-gen backend");
+    if (lse.has_value()) {
+      TVM_FFI_CHECK(!tensor_views_overlap(sinks_tv, lse.value()),
+                    "sinks and lse must not share overlapping memory for trtllm-gen backend");
+    }
+  }
 
   auto q_data_type = dl_dtype_to_tllm_data_type(query.dtype());
   auto k_data_type = dl_dtype_to_tllm_data_type(key.dtype());
   auto v_data_type = dl_dtype_to_tllm_data_type(value.dtype());
   auto o_data_type = dl_dtype_to_tllm_data_type(out.dtype());
   const auto stream = get_stream(query.device());
-  int num_qo_heads = query.size(1);
   int num_kv_heads = key.size(1);
   int sum_seq_q = query.size(0);
   int sum_seq_kv = key.size(0);
@@ -1409,6 +1754,19 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
       sliding_layout.page_size;
   int const sparse_num_pages_in_mem_pool = static_cast<int>(primary_num_rows);
 
+  float* attention_sinks_ptr =
+      validate_and_get_attention_sinks_ptr(attention_sinks, query, num_qo_heads);
+  if (attention_sinks.has_value()) {
+    auto const& sinks_tv = attention_sinks.value();
+    TVM_FFI_CHECK(!tensor_views_overlap(sinks_tv, out),
+                  "sinks and out must not share overlapping memory for trtllm-gen backend");
+    if (dsv4_output_scale.has_value()) {
+      TVM_FFI_CHECK(
+          !tensor_views_overlap(sinks_tv, dsv4_output_scale.value()),
+          "sinks and dsv4_output_scale must not share overlapping memory for trtllm-gen backend");
+    }
+  }
+
   int* sparse_indices_ptr = static_cast<int*>(sparse_indices.data_ptr());
   bool const needs_index_remap =
       !sparse_indices_are_storage_offsets &&
@@ -1427,13 +1785,6 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
         primary_layout.page_coordinate_stride, sliding_layout.page_size,
         sliding_layout.page_coordinate_stride);
     FLASHINFER_CUDA_CHECK(cudaGetLastError());
-  }
-
-  float* attention_sinks_ptr = nullptr;
-  if (attention_sinks.has_value()) {
-    TVM_FFI_ICHECK_EQ(attention_sinks.value().dtype(), dl_float32)
-        << "attention_sinks must be a float tensor";
-    attention_sinks_ptr = static_cast<float*>(attention_sinks.value().data_ptr());
   }
 
   auto maybe_bmm1_scale_value = bmm1_scale.as<double>();
@@ -1486,12 +1837,178 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
       dsv4_output_scale_ptr, dsv4_scale_buf_m, stream);
 }
 
+namespace {
+
+__global__ void PadMlaQueryHeadsVec16Kernel(uint4 const* __restrict__ src, uint4* __restrict__ dst,
+                                            int64_t num_tokens, int32_t valid_cols,
+                                            int32_t total_cols) {
+  int64_t const col = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= total_cols) return;
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+  bool const is_valid = col < valid_cols;
+  for (int64_t tok = blockIdx.y; tok < num_tokens; tok += gridDim.y) {
+    uint4 const v = is_valid ? src[tok * valid_cols + col] : make_uint4(0u, 0u, 0u, 0u);
+    dst[tok * total_cols + col] = v;
+  }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__global__ void UnpadMlaOutputHeadsVec16Kernel(uint4 const* __restrict__ src,
+                                               uint4* __restrict__ dst, int64_t num_tokens,
+                                               int32_t src_cols, int32_t dst_cols) {
+  int64_t const col = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (col >= dst_cols) return;
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+  for (int64_t tok = blockIdx.y; tok < num_tokens; tok += gridDim.y) {
+    dst[tok * dst_cols + col] = src[tok * src_cols + col];
+  }
+#if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+inline void check_vec16_mla_3d_contiguous(TensorView const& t, char const* name) {
+  CHECK_CUDA(t);
+  TVM_FFI_ICHECK_EQ(t.ndim(), 3) << name << " must be 3D [num_tokens, num_heads, head_dim]";
+  TVM_FFI_ICHECK_EQ(t.dtype().lanes, 1) << name << " must have dtype lanes == 1";
+  TVM_FFI_ICHECK(t.dtype().bits == 8 || t.dtype().bits == 16 || t.dtype().bits == 32)
+      << name << " must have 8-, 16-, or 32-bit scalar elements";
+  if (t.size(2) > 0) {
+    TVM_FFI_ICHECK_EQ(t.stride(2), 1) << name << " innermost stride must be 1";
+    if (t.size(1) > 1) {
+      TVM_FFI_ICHECK_EQ(t.stride(1), t.size(2)) << name << " head stride must equal head_dim";
+    }
+    if (t.size(0) > 1) {
+      TVM_FFI_ICHECK_EQ(t.stride(0), t.size(1) * t.size(2))
+          << name << " token stride must be contiguous";
+    }
+  }
+  TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(tensor_effective_data_ptr(t)) % 16, 0)
+      << name << " must be 16-byte aligned";
+}
+
+}  // namespace
+
+void mla_pad_query_heads(TensorView src, TensorView dst, bool enable_pdl) {
+  check_vec16_mla_3d_contiguous(src, "src");
+  check_vec16_mla_3d_contiguous(dst, "dst");
+  TVM_FFI_ICHECK(src.device().device_type == dst.device().device_type &&
+                 src.device().device_id == dst.device().device_id)
+      << "src and dst must reside on the same CUDA device";
+  TVM_FFI_ICHECK(src.dtype().code == dst.dtype().code && src.dtype().bits == dst.dtype().bits &&
+                 src.dtype().lanes == dst.dtype().lanes)
+      << "src and dst must have the same dtype";
+  int64_t const num_tokens = src.size(0);
+  int64_t const src_heads = src.size(1);
+  int64_t const dst_heads = dst.size(1);
+  int64_t const head_dim = src.size(2);
+  TVM_FFI_ICHECK_EQ(dst.size(0), num_tokens);
+  TVM_FFI_ICHECK_EQ(dst.size(2), head_dim);
+  TVM_FFI_ICHECK(src_heads > 0 && src_heads <= dst_heads);
+  int64_t const elem_bytes = static_cast<int64_t>(src.dtype().bits) / 8;
+  TVM_FFI_ICHECK(elem_bytes > 0 && (head_dim * elem_bytes) % 16 == 0);
+  if (num_tokens == 0 || head_dim == 0) {
+    return;
+  }
+  TVM_FFI_ICHECK(!tensor_views_overlap(src, dst))
+      << "src and dst must not share overlapping memory";
+  int64_t const vec16_per_head = (head_dim * elem_bytes) / 16;
+  int64_t const valid_cols_64 = src_heads * vec16_per_head;
+  int64_t const total_cols_64 = dst_heads * vec16_per_head;
+  constexpr int64_t kThreads = 256;
+  int64_t const grid_x_64 = (total_cols_64 + kThreads - 1) / kThreads;
+  TVM_FFI_ICHECK(total_cols_64 > 0 && total_cols_64 <= INT32_MAX && grid_x_64 <= INT32_MAX);
+
+  ffi::CUDADeviceGuard device_guard(src.device().device_id);
+  auto const stream = get_stream(src.device());
+  int32_t const valid_cols = static_cast<int32_t>(valid_cols_64);
+  int32_t const total_cols = static_cast<int32_t>(total_cols_64);
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(static_cast<uint32_t>(grid_x_64),
+                        static_cast<uint32_t>(std::min<int64_t>(num_tokens, 65535)));
+  config.blockDim = static_cast<uint32_t>(kThreads);
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+  cudaLaunchAttribute attrs[1];
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
+  config.numAttrs = 1;
+  config.attrs = attrs;
+  cudaError_t err = cudaLaunchKernelEx(
+      &config, PadMlaQueryHeadsVec16Kernel,
+      reinterpret_cast<uint4 const*>(tensor_effective_data_ptr(src)),
+      reinterpret_cast<uint4*>(tensor_effective_data_ptr(dst)), num_tokens, valid_cols, total_cols);
+  TVM_FFI_ICHECK(err == cudaSuccess)
+      << "PadMlaQueryHeadsVec16Kernel failed: " << cudaGetErrorString(err);
+}
+
+void mla_unpad_output_heads(TensorView src, TensorView dst, bool enable_pdl) {
+  check_vec16_mla_3d_contiguous(src, "src");
+  check_vec16_mla_3d_contiguous(dst, "dst");
+  TVM_FFI_ICHECK(src.device().device_type == dst.device().device_type &&
+                 src.device().device_id == dst.device().device_id)
+      << "src and dst must reside on the same CUDA device";
+  TVM_FFI_ICHECK(src.dtype().code == dst.dtype().code && src.dtype().bits == dst.dtype().bits &&
+                 src.dtype().lanes == dst.dtype().lanes)
+      << "src and dst must have the same dtype";
+  int64_t const num_tokens = src.size(0);
+  int64_t const src_heads = src.size(1);
+  int64_t const dst_heads = dst.size(1);
+  int64_t const head_dim = src.size(2);
+  TVM_FFI_ICHECK_EQ(dst.size(0), num_tokens);
+  TVM_FFI_ICHECK_EQ(dst.size(2), head_dim);
+  TVM_FFI_ICHECK(dst_heads > 0 && dst_heads <= src_heads);
+  int64_t const elem_bytes = static_cast<int64_t>(src.dtype().bits) / 8;
+  TVM_FFI_ICHECK(elem_bytes > 0 && (head_dim * elem_bytes) % 16 == 0);
+  if (num_tokens == 0 || head_dim == 0) {
+    return;
+  }
+  TVM_FFI_ICHECK(!tensor_views_overlap(src, dst))
+      << "src and dst must not share overlapping memory";
+  int64_t const vec16_per_head = (head_dim * elem_bytes) / 16;
+  int64_t const src_cols_64 = src_heads * vec16_per_head;
+  int64_t const dst_cols_64 = dst_heads * vec16_per_head;
+  constexpr int64_t kThreads = 256;
+  int64_t const grid_x_64 = (dst_cols_64 + kThreads - 1) / kThreads;
+  TVM_FFI_ICHECK(src_cols_64 > 0 && src_cols_64 <= INT32_MAX && grid_x_64 <= INT32_MAX);
+
+  ffi::CUDADeviceGuard device_guard(src.device().device_id);
+  auto const stream = get_stream(src.device());
+  int32_t const src_cols = static_cast<int32_t>(src_cols_64);
+  int32_t const dst_cols = static_cast<int32_t>(dst_cols_64);
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(static_cast<uint32_t>(grid_x_64),
+                        static_cast<uint32_t>(std::min<int64_t>(num_tokens, 65535)));
+  config.blockDim = static_cast<uint32_t>(kThreads);
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+  cudaLaunchAttribute attrs[1];
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = enable_pdl;
+  config.numAttrs = 1;
+  config.attrs = attrs;
+  cudaError_t err = cudaLaunchKernelEx(
+      &config, UnpadMlaOutputHeadsVec16Kernel,
+      reinterpret_cast<uint4 const*>(tensor_effective_data_ptr(src)),
+      reinterpret_cast<uint4*>(tensor_effective_data_ptr(dst)), num_tokens, src_cols, dst_cols);
+  TVM_FFI_ICHECK(err == cudaSuccess)
+      << "UnpadMlaOutputHeadsVec16Kernel failed: " << cudaGetErrorString(err);
+}
+
 namespace trtllm_cubin_loader {
 #include <flashinfer/cubin_loader.h>
 }
 
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_paged_attention_decode, trtllm_paged_attention_decode);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(_mla_plan_head_divisor, mla_plan_head_divisor);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(_mla_pad_query_heads, mla_pad_query_heads);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(_mla_unpad_output_heads, mla_unpad_output_heads);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_paged_attention_context, trtllm_paged_attention_context);
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(trtllm_paged_attention_decode_sparse_mla_dsv4,
                               trtllm_paged_attention_decode_sparse_mla_dsv4);

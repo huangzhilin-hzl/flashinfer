@@ -30,10 +30,12 @@ using flashinfer::sparse_mla_sm120::pipeline::SlotRelease;
 // ============================================================================
 // Multi-Group (MG) Prefill Kernel — 1 or 2 head groups per CTA
 //
-// MG_N_HG_T = 2 (HEADS_PER_CTA=32): NUM_HEADS in {32,64,128}, KV reused across
-//             both groups (2× reuse, deferred row_sum, higher MMA utilization).
-// MG_N_HG_T = 1 (HEADS_PER_CTA=16): NUM_HEADS in {8,16}; NH=8 zero-pads the
-//             upper 8 rows and gates all global reads/writes.
+// MG_N_HG_T = 2 (HEADS_PER_CTA=32): NUM_HEADS in {32,64,128} or runtime-H
+//             (NUM_HEADS=0, heads > 16); KV reused across both groups (2×
+//             reuse, deferred row_sum, higher MMA utilization).
+// MG_N_HG_T = 1 (HEADS_PER_CTA=16): NUM_HEADS in {8,16} or runtime-H
+//             (NUM_HEADS=0, heads <= 16); partial groups zero-pad and gate all
+//             global reads/writes.
 // ============================================================================
 
 // SmemLayoutMG / SmemPtrsMG are parameterised on the default MG_N_HG=2 layout;
@@ -78,16 +80,28 @@ __device__ __forceinline__ void prefill_mg_impl(
   using AddressReady =
       flashinfer::sparse_mla_sm120::pipeline::StoreHandoff<6, 7, IO_THREADS, MATH_THREADS>;
 
-  static_assert(NUM_HEADS % MG_HEADS_PER_CTA == 0 || (MG_N_HG_T == 1 && NUM_HEADS < HPB),
-                "NUM_HEADS must fill MG_HEADS_PER_CTA, except a single padded head group");
-  static constexpr int REPLICATE_H = (NUM_HEADS + MG_HEADS_PER_CTA - 1) / MG_HEADS_PER_CTA;
-  static constexpr int VALID_HPB = (NUM_HEADS < HPB) ? NUM_HEADS : HPB;
+  static_assert(
+      NUM_HEADS == 0 || NUM_HEADS % MG_HEADS_PER_CTA == 0 || (MG_N_HG_T == 1 && NUM_HEADS < HPB),
+      "NUM_HEADS must fill MG_HEADS_PER_CTA, except runtime-H or a single padded group");
+  constexpr bool DEDICATED = NUM_HEADS != 0;
+  constexpr int STATIC_VALID_HPB = (NUM_HEADS < HPB) ? NUM_HEADS : HPB;
+  const int heads = DEDICATED ? NUM_HEADS : cold.num_heads;
+  const int replicate_h = (heads + MG_HEADS_PER_CTA - 1) / MG_HEADS_PER_CTA;
   static constexpr bool USE_WFP8_ROW_XOR = DUAL_CACHE && (PAGE_BLOCK_SIZE_EXTRA == 2);
 
-  const int s_i = blockIdx.x / REPLICATE_H;
-  const int h_tile = blockIdx.x % REPLICATE_H;
+  const int s_i = blockIdx.x / replicate_h;
+  const int h_tile = blockIdx.x % replicate_h;
   const int h_start = h_tile * MG_HEADS_PER_CTA;
   if (s_i >= num_tokens) return;
+
+  auto group_valid_h = [&](int g) -> int {
+    if constexpr (DEDICATED) {
+      return STATIC_VALID_HPB;
+    } else {
+      const int rem = heads - (h_start + g * HPB);
+      return rem <= 0 ? 0 : (rem < HPB ? rem : HPB);
+    }
+  };
 
   // Whole-tile main-cache tile count (the binding guarantees topk % BI == 0).
   const int NI = cold.topk / BI;
@@ -258,15 +272,17 @@ __device__ __forceinline__ void prefill_mg_impl(
     // ── Quantize Q for both groups ─────────────────────────────
 #pragma unroll
     for (int g = 0; g < MG_N_HG; g++) {
+      const int valid_h = group_valid_h(g);
       const bf16* q_base_g =
-          Q + (size_t)s_i * NUM_HEADS * KV::D_QK + (size_t)(h_start + g * HPB) * KV::D_QK;
+          valid_h > 0 ? Q + (size_t)s_i * heads * KV::D_QK + (size_t)(h_start + g * HPB) * KV::D_QK
+                      : Q;
       if constexpr (QkMode == QkComputeMode::BF16) {
         load_q_bf16_to_smem<MT, MATH_THREADS>(sm.q_nope_bf16(g), sm.q_rope() + g * HPB * KV::D_ROPE,
-                                              q_base_g, VALID_HPB, cold.mega.row(s_i));
+                                              q_base_g, valid_h, cold.mega.row(s_i));
       } else {
         quantize_q_to_smem<MT, MATH_THREADS>(sm.q_nope_fp8(g), sm.q_nope_sc(g),
-                                             sm.q_rope() + g * HPB * KV::D_ROPE, q_base_g,
-                                             VALID_HPB, cold.mega.row(s_i));
+                                             sm.q_rope() + g * HPB * KV::D_ROPE, q_base_g, valid_h,
+                                             cold.mega.row(s_i));
       }
     }
 
@@ -753,29 +769,34 @@ __device__ __forceinline__ void prefill_mg_impl(
     bf16* staging_bf16 = reinterpret_cast<bf16*>(sm.kv_buf(0));
     constexpr int BF16_STAGING_STRIDE = KV::D_V;
     constexpr size_t h_stride = KV::D_V;
-    constexpr size_t token_stride = (size_t)NUM_HEADS * KV::D_V;
+    const size_t token_stride = (size_t)heads * KV::D_V;
 
 #pragma unroll
     for (int g = 0; g < MG_N_HG; g++) {
+      const int g_h_start = h_start + g * HPB;
+      const int valid_h = group_valid_h(g);
       // The sink denominator and accumulator use the same max frame.
       float il0, il1;
       if (cold.attn_sink != nullptr) {
-        int h0 = h_start + g * HPB + gid;
-        float s0 = __ldg(cold.attn_sink + h0) * LOG2E;
-        float m0 = sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid];
-        float l0 = sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid];
-        float weight0 = exp2f(-fabsf(s0 - m0));
-        float numerator0 = s0 > m0 ? weight0 : 1.f;
-        float d0 = s0 > m0 ? l0 * weight0 + 1.f : l0 + weight0;
-        il0 = l0 > 0.f ? numerator0 / d0 : 0.f;
-        if constexpr (VALID_HPB > 8) {
-          float s1 = __ldg(cold.attn_sink + h0 + 8) * LOG2E;
-          float m1 = sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid + 8];
-          float l1 = sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8];
-          float weight1 = exp2f(-fabsf(s1 - m1));
-          float numerator1 = s1 > m1 ? weight1 : 1.f;
-          float d1 = s1 > m1 ? l1 * weight1 + 1.f : l1 + weight1;
-          il1 = l1 > 0.f ? numerator1 / d1 : 0.f;
+        if ((DEDICATED && STATIC_VALID_HPB >= 8) || gid < valid_h) {
+          float s0 = __ldg(cold.attn_sink + g_h_start + gid) * LOG2E;
+          il0 = prefill_sink_inv_denom(sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid],
+                                       sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid], s0);
+        } else {
+          il0 = 0.f;
+        }
+        if constexpr (DEDICATED) {
+          if constexpr (STATIC_VALID_HPB > 8) {
+            float s1 = __ldg(cold.attn_sink + g_h_start + gid + 8) * LOG2E;
+            il1 = prefill_sink_inv_denom(sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid + 8],
+                                         sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8], s1);
+          } else {
+            il1 = 0.f;
+          }
+        } else if (gid + 8 < valid_h) {
+          float s1 = __ldg(cold.attn_sink + g_h_start + gid + 8) * LOG2E;
+          il1 = prefill_sink_inv_denom(sm.m_smem()[g * SMG::ML_GRP_STRIDE + gid + 8],
+                                       sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8], s1);
         } else {
           il1 = 0.f;
         }
@@ -783,12 +804,12 @@ __device__ __forceinline__ void prefill_mg_impl(
         il0 = (sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid] > 0.f)
                   ? (1.f / sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid])
                   : 0.f;
-        if constexpr (VALID_HPB > 8) {
+        if constexpr (DEDICATED && STATIC_VALID_HPB <= 8) {
+          il1 = 0.f;
+        } else {
           il1 = (sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8] > 0.f)
                     ? (1.f / sm.l_smem()[g * SMG::ML_GRP_STRIDE + gid + 8])
                     : 0.f;
-        } else {
-          il1 = 0.f;
         }
       }
 
@@ -817,11 +838,10 @@ __device__ __forceinline__ void prefill_mg_impl(
 
       // Coalesced write
       {
-        const int g_h_start = h_start + g * HPB;
         const size_t out_base = (size_t)s_i * token_stride + (size_t)g_h_start * h_stride;
         constexpr int BF16_PER_STORE = 8;
         constexpr int STORES_PER_HEAD = KV::D_V / BF16_PER_STORE;
-        for (int idx = threadIdx.x; idx < VALID_HPB * STORES_PER_HEAD; idx += MATH_THREADS) {
+        for (int idx = threadIdx.x; idx < valid_h * STORES_PER_HEAD; idx += MATH_THREADS) {
           int h = idx / STORES_PER_HEAD;
           int d8 = (idx - h * STORES_PER_HEAD) * BF16_PER_STORE;
           uint4 v = *reinterpret_cast<const uint4*>(&staging_bf16[h * BF16_STAGING_STRIDE + d8]);
@@ -834,12 +854,12 @@ __device__ __forceinline__ void prefill_mg_impl(
       }
 
       // Write LSE for this group (merged with attn_sink if present)
-      if (threadIdx.x < VALID_HPB) {
+      if (threadIdx.x < valid_h) {
         int h = threadIdx.x;
         float lse = softmax_lse(sm.m_smem()[g * SMG::ML_GRP_STRIDE + h],
                                 sm.l_smem()[g * SMG::ML_GRP_STRIDE + h]);
         if (cold.attn_sink != nullptr) {
-          float sink_log2 = __ldg(cold.attn_sink + h_start + g * HPB + h) * LOG2E;
+          float sink_log2 = __ldg(cold.attn_sink + g_h_start + h) * LOG2E;
           if (sm.l_smem()[g * SMG::ML_GRP_STRIDE + h] > 0.f)
             lse = fmaxf(lse, sink_log2) + log2f(1.f + exp2f(-fabsf(sink_log2 - lse)));
           else
@@ -847,7 +867,7 @@ __device__ __forceinline__ void prefill_mg_impl(
         } else if (sm.l_smem()[g * SMG::ML_GRP_STRIDE + h] == 0.f) {
           lse = -INFINITY;
         }
-        size_t lse_idx = (size_t)s_i * cold.out_lse_stride_elems + (h_start + g * HPB + h);
+        size_t lse_idx = (size_t)s_i * cold.out_lse_stride_elems + (g_h_start + h);
         out_lse[lse_idx] = scale_output_lse(lse, cold.lse_scale);
       }
 

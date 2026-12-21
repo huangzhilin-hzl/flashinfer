@@ -129,3 +129,17 @@ __device__ __forceinline__ const uint8_t* prefill_kv_entry_base(
   }
   return valid ? base : sparse_mla_zero_row;
 }
+
+// Compute 1 / (l + exp2(sink_log2 - m)) in a max-stable, infinity-safe form
+// for a row with running max `m` and positive sum `l`:
+//   - l <= 0.f          -> 0.f
+//   - sink_log2 == +inf -> 0.f (including when m == +inf, avoiding inf - inf)
+//   - sink_log2 == -inf -> 1.f / l (including when m == -inf)
+__device__ __forceinline__ float prefill_sink_inv_denom(float m, float l, float sink_log2) {
+  if (!(l > 0.f) || sink_log2 == INFINITY) return 0.f;
+  if (sink_log2 == -INFINITY) return 1.f / l;
+  float weight = exp2f(-fabsf(sink_log2 - m));
+  float numerator = sink_log2 > m ? weight : 1.f;
+  float denom = sink_log2 > m ? l * weight + 1.f : l + weight;
+  return numerator / denom;
+}

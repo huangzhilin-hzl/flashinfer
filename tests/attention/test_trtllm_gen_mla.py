@@ -1217,6 +1217,1233 @@ def test_trtllm_batch_decode_sparse_mla_small_power_of_two_heads(
     )
 
 
+@pytest.mark.parametrize(
+    "num_heads,dtype,topk",
+    [
+        # Hybrid multi-tile SwapsMmaAb / 2CTA Q64 (H % 8 == 0 in 65..127):
+        (96, torch.bfloat16, 128),
+        (96, torch.bfloat16, 2048),
+        (96, torch.float8_e4m3fn, 128),
+        (96, torch.float8_e4m3fn, 2048),
+        (80, torch.bfloat16, 128),
+        (80, torch.float8_e4m3fn, 2048),
+        (112, torch.bfloat16, 128),
+        (72, torch.bfloat16, 128),
+        (120, torch.float8_e4m3fn, 128),
+        # Internal head-padded path (H % 8 != 0 in 65..127):
+        (65, torch.bfloat16, 128),
+        (70, torch.float8_e4m3fn, 128),
+        (95, torch.bfloat16, 2048),
+        (97, torch.bfloat16, 128),
+        (127, torch.float8_e4m3fn, 128),
+    ],
+)
+def test_trtllm_batch_decode_sparse_mla_head_gap_65_to_127(
+    num_heads: int,
+    dtype: torch.dtype,
+    topk: int,
+) -> None:
+    _run_trtllm_batch_decode_sparse_mla_head_case(
+        num_heads,
+        2,
+        dtype,
+        topk,
+    )
+
+
+@pytest.mark.parametrize("num_heads", [96, 70, 97])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("use_cum_seq_lens_q", [False, True])
+@pytest.mark.parametrize("backend", ["trtllm-gen", "auto"])
+def test_trtllm_sparse_mla_head_gap_multi_q_and_ragged(
+    num_heads: int,
+    dtype: torch.dtype,
+    use_cum_seq_lens_q: bool,
+    backend: str,
+) -> None:
+    if (
+        not torch.cuda.is_available()
+        or get_compute_capability(torch.device("cuda"))[0] != 10
+    ):
+        pytest.skip("TRTLLM-GEN sparse MLA head-gap test requires SM100/SM103/SM107")
+    trtllm_batch_decode_mla_sparse(
+        batch_size=2,
+        scale=1.0,
+        dtype=dtype,
+        q_len_per_request=4,
+        topk=128,
+        is_varlen=True,
+        enable_pdl=False,
+        backend=backend,
+        qk_nope_head_dim=128,
+        num_attn_heads=num_heads,
+        use_cum_seq_lens_q=use_cum_seq_lens_q,
+    )
+
+
+@pytest.mark.parametrize("num_heads", [96, 70, 97])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("qk_rope_head_dim", [64, 0])
+@pytest.mark.parametrize("enable_sink", [False, True])
+def test_trtllm_sparse_mla_head_gap_lse_sinks_dynamic_and_cuda_graph(
+    num_heads: int,
+    dtype: torch.dtype,
+    qk_rope_head_dim: int,
+    enable_sink: bool,
+) -> None:
+    if (
+        not torch.cuda.is_available()
+        or get_compute_capability(torch.device("cuda"))[0] != 10
+    ):
+        pytest.skip("TRTLLM-GEN sparse MLA head-gap test requires SM100/SM103/SM107")
+
+    torch.manual_seed(17 + num_heads + qk_rope_head_dim)
+    device = torch.device("cuda")
+    kv_lora_rank = 512
+    head_dim = kv_lora_rank + qk_rope_head_dim
+    batch_size, q_len, page_size, num_pages, topk = 2, 2, 32, 8, 128
+    total_kv_rows = num_pages * page_size
+    total_q = batch_size * q_len
+
+    # High-contrast inputs and sinks near log(topk) ensure stale graph outputs
+    # or omitted sinks cannot slip past numerical tolerances.
+    query = (
+        torch.randn(batch_size, q_len, num_heads, head_dim, device=device) * 0.8
+    ).to(dtype)
+    kv_cache = (torch.randn(num_pages, 1, page_size, head_dim, device=device) * 0.8).to(
+        dtype
+    )
+    kv_flat_f32 = kv_cache.reshape(total_kv_rows, head_dim).float()
+    indices = torch.randint(
+        0, total_kv_rows, (batch_size, q_len, topk), dtype=torch.int32, device=device
+    )
+    seq_lens = torch.full(
+        (batch_size,), total_kv_rows, dtype=torch.int32, device=device
+    )
+    top_k_lens = (
+        torch.tensor([64, 96, 128, 48], dtype=torch.int32, device=device)
+        if qk_rope_head_dim == 0
+        else None
+    )
+    if top_k_lens is not None:
+        for t in range(total_q):
+            b, q_i = divmod(t, q_len)
+            indices[b, q_i, int(top_k_lens[t].item()) :] = -1
+    sinks = (
+        torch.full((num_heads,), math.log(topk), dtype=torch.float32, device=device)
+        + torch.linspace(-0.5, 0.5, num_heads, dtype=torch.float32, device=device)
+        if enable_sink
+        else None
+    )
+    bmm1_scale = 1.0 / math.sqrt(head_dim if qk_rope_head_dim == 0 else 192)
+    workspace = torch.zeros(workspace_size, dtype=torch.uint8, device=device)
+    out = torch.empty(
+        batch_size, q_len, num_heads, kv_lora_rank, dtype=torch.bfloat16, device=device
+    )
+    lse = torch.empty(total_q, num_heads, dtype=torch.float32, device=device)
+
+    def _compute_ref(q_tensor, idx_tensor, sink_tensor):
+        r_out = torch.empty(
+            batch_size,
+            q_len,
+            num_heads,
+            kv_lora_rank,
+            dtype=torch.float32,
+            device=device,
+        )
+        r_lse = torch.empty(total_q, num_heads, dtype=torch.float32, device=device)
+        for b in range(batch_size):
+            for q_i in range(q_len):
+                t = b * q_len + q_i
+                row_idx = idx_tensor[b, q_i]
+                valid_idx = row_idx[row_idx >= 0].long()
+                kv_sel = kv_flat_f32[valid_idx]
+                logits = (q_tensor[b, q_i].float() @ kv_sel.T) * bmm1_scale
+                if sink_tensor is not None:
+                    logits_with_sink = torch.cat([logits, sink_tensor[:, None]], dim=-1)
+                    row_lse = torch.logsumexp(logits_with_sink, dim=-1)
+                    probs = torch.exp(logits - row_lse[:, None])
+                else:
+                    row_lse = torch.logsumexp(logits, dim=-1)
+                    probs = torch.softmax(logits, dim=-1)
+                r_out[b, q_i] = probs @ kv_sel[:, :kv_lora_rank]
+                r_lse[t] = row_lse
+        return r_out, r_lse
+
+    # Exercise both trtllm_prefill_with_kv_cache_mla (q_len > 1) and CUDA graph replay.
+    ret_out, ret_lse = flashinfer.prefill.trtllm_prefill_with_kv_cache_mla(
+        query=query,
+        kv_cache=kv_cache,
+        workspace_buffer=workspace,
+        qk_nope_head_dim=128,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_tables=indices,
+        seq_lens=seq_lens,
+        max_seq_len=total_kv_rows,
+        sparse_mla_top_k=topk,
+        out=out,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=1.0,
+        sinks=sinks,
+        lse=lse,
+        return_lse=True,
+        return_lse_base="basee",
+        sparse_mla_top_k_lens=top_k_lens,
+        backend="trtllm-gen",
+    )
+    assert ret_out is out and ret_lse is lse
+    eager_out, eager_lse = out.clone(), lse.clone()
+
+    ref_out, ref_lse = _compute_ref(query, indices, sinks)
+    if enable_sink:
+        _, ref_lse_no_sink = _compute_ref(query, indices, None)
+        assert (ref_lse - ref_lse_no_sink).abs().max().item() > 0.3
+
+    tol = 2.5e-2 if dtype == torch.bfloat16 else 1.2e-1
+    torch.testing.assert_close(eager_out.float(), ref_out, rtol=tol, atol=tol)
+    torch.testing.assert_close(eager_lse, ref_lse, rtol=tol, atol=tol)
+
+    # Validate CUDA graph capture & replay with mutated query/sink values.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flashinfer.prefill.trtllm_prefill_with_kv_cache_mla(
+            query=query,
+            kv_cache=kv_cache,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=indices,
+            seq_lens=seq_lens,
+            max_seq_len=total_kv_rows,
+            sparse_mla_top_k=topk,
+            out=out,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=1.0,
+            sinks=sinks,
+            lse=lse,
+            return_lse=True,
+            return_lse_base="basee",
+            sparse_mla_top_k_lens=top_k_lens,
+            backend="trtllm-gen",
+        )
+    out.fill_(float("nan"))
+    lse.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, eager_out, rtol=0, atol=0)
+    torch.testing.assert_close(lse, eager_lse, rtol=0, atol=0)
+
+    # Mutate query (and sinks when enabled) in place; compare fresh eager
+    # against pre-mutation outputs (must shift well above tol), verify replay
+    # matches fresh eager bit-for-bit, and verify fresh eager against FP32 ref.
+    query.copy_((torch.randn_like(query, dtype=torch.float32) * 0.8).to(dtype))
+    if sinks is not None:
+        sinks.add_(1.5)
+    fresh_out = torch.empty_like(out)
+    fresh_lse = torch.empty_like(lse)
+    flashinfer.prefill.trtllm_prefill_with_kv_cache_mla(
+        query=query,
+        kv_cache=kv_cache,
+        workspace_buffer=workspace,
+        qk_nope_head_dim=128,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_tables=indices,
+        seq_lens=seq_lens,
+        max_seq_len=total_kv_rows,
+        sparse_mla_top_k=topk,
+        out=fresh_out,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=1.0,
+        sinks=sinks,
+        lse=fresh_lse,
+        return_lse=True,
+        return_lse_base="basee",
+        sparse_mla_top_k_lens=top_k_lens,
+        backend="trtllm-gen",
+    )
+    torch.cuda.synchronize()
+    assert (fresh_out.float() - eager_out.float()).abs().max().item() > 0.15
+    assert (fresh_lse - eager_lse).abs().max().item() > 0.15
+
+    out.fill_(float("nan"))
+    lse.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, fresh_out, rtol=0, atol=0)
+    torch.testing.assert_close(lse, fresh_lse, rtol=0, atol=0)
+
+    ref_out2, ref_lse2 = _compute_ref(query, indices, sinks)
+    torch.testing.assert_close(fresh_out.float(), ref_out2, rtol=tol, atol=tol)
+    torch.testing.assert_close(fresh_lse, ref_lse2, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize("num_heads", [96, 97, 127, 128])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("lse_base", ["basee", "base2"])
+def test_trtllm_sparse_mla_head_gap_split_kv_structured_sinks(
+    num_heads: int,
+    dtype: torch.dtype,
+    lse_base: str,
+) -> None:
+    """Split-KV (topk=2048) structured sinks including finite sink=100 overflow regression."""
+    if (
+        not torch.cuda.is_available()
+        or get_compute_capability(torch.device("cuda"))[0] != 10
+    ):
+        pytest.skip(
+            "TRTLLM-GEN sparse MLA split-KV sink test requires SM100/SM103/SM107"
+        )
+
+    device = torch.device("cuda")
+    kv_lora_rank, qk_rope_head_dim = 512, 64
+    head_dim = kv_lora_rank + qk_rope_head_dim
+    batch_size, q_len, page_size, topk = 1, 1, 64, 2048
+    num_pages = topk // page_size
+
+    # Zero Q + constant V=0.5 makes every KV logit 0 so exact sink math is closed-form.
+    query = torch.zeros(
+        (batch_size, q_len, num_heads, head_dim), dtype=dtype, device=device
+    )
+    kv_cache = torch.zeros(
+        (num_pages, 1, page_size, head_dim), dtype=dtype, device=device
+    )
+    kv_cache[..., :kv_lora_rank].fill_(0.5)
+    indices = (
+        torch.arange(topk, dtype=torch.int32, device=device)
+        .view(1, 1, topk)
+        .contiguous()
+    )
+    seq_lens = torch.full((batch_size,), topk, dtype=torch.int32, device=device)
+
+    pattern = [math.log(topk), 100.0, -100.0, float("-inf"), float("inf")]
+    sinks_tensor = torch.tensor(
+        [pattern[h % len(pattern)] for h in range(num_heads)],
+        dtype=torch.float32,
+        device=device,
+    )
+    bmm1_scale = 1.0 / math.sqrt(192.0)
+    workspace = torch.zeros(workspace_size, dtype=torch.uint8, device=device)
+    lse_scale = 1.0 if lse_base == "basee" else (1.0 / math.log(2.0))
+
+    # Exercise both raw Tensor and singleton list sink forms.
+    for sink_arg in (sinks_tensor, [sinks_tensor]):
+        out = torch.full(
+            (batch_size, q_len, num_heads, kv_lora_rank),
+            float("nan"),
+            dtype=torch.bfloat16,
+            device=device,
+        )
+        lse = torch.full(
+            (batch_size * q_len, num_heads),
+            float("nan"),
+            dtype=torch.float32,
+            device=device,
+        )
+        ret_out, ret_lse = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=query,
+            kv_cache=kv_cache,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=indices,
+            seq_lens=seq_lens,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            out=out,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=1.0,
+            sinks=sink_arg,
+            lse=lse,
+            return_lse=True,
+            return_lse_base=lse_base,
+            backend="trtllm-gen",
+        )
+        assert ret_out is out and ret_lse is lse
+        assert not torch.isnan(out).any()
+        assert not torch.isnan(lse).any()
+
+        # Head 0: sink = log(2048) -> exact 50/50 split: out = 0.25, lse = log(4096).
+        torch.testing.assert_close(
+            out[0, 0, 0].float(),
+            torch.full((kv_lora_rank,), 0.25, device=device),
+            atol=2e-2,
+            rtol=2e-2,
+        )
+        torch.testing.assert_close(
+            lse[0, 0],
+            torch.tensor(math.log(2 * topk) * lse_scale, device=device),
+            atol=2e-2,
+            rtol=1e-3,
+        )
+        # Head 1: finite sink = 100.0 -> zero output and finite LSE ≈ 100 (no +inf overflow).
+        torch.testing.assert_close(
+            out[0, 0, 1].float(),
+            torch.zeros(kv_lora_rank, device=device),
+            atol=1e-3,
+            rtol=0.0,
+        )
+        assert torch.isfinite(lse[0, 1])
+        torch.testing.assert_close(
+            lse[0, 1],
+            torch.tensor(100.0 * lse_scale, device=device),
+            atol=5e-2,
+            rtol=1e-3,
+        )
+        # Heads 2 (-100) and 3 (-inf): negligible sink -> out = 0.5, lse = log(2048).
+        for h_idx in (2, 3):
+            torch.testing.assert_close(
+                out[0, 0, h_idx].float(),
+                torch.full((kv_lora_rank,), 0.5, device=device),
+                atol=2e-2,
+                rtol=2e-2,
+            )
+            torch.testing.assert_close(
+                lse[0, h_idx],
+                torch.tensor(math.log(topk) * lse_scale, device=device),
+                atol=2e-2,
+                rtol=1e-3,
+            )
+        # Head 4 (+inf): zero output and +inf LSE.
+        assert torch.count_nonzero(out[0, 0, 4]).item() == 0
+        assert torch.isposinf(lse[0, 4])
+
+
+@pytest.mark.parametrize("num_heads", [70, 96, 97, 128])
+def test_trtllm_sparse_mla_head_gap_noncontiguous_views(num_heads: int) -> None:
+    """Sentinel-backed non-contiguous out, strided indices, and 3D batch-pitched LSE."""
+    if (
+        not torch.cuda.is_available()
+        or get_compute_capability(torch.device("cuda"))[0] != 10
+    ):
+        pytest.skip("TRTLLM-GEN sparse MLA view test requires SM100/SM103/SM107")
+
+    torch.manual_seed(42 + num_heads)
+    device = torch.device("cuda")
+    kv_lora_rank, qk_rope_head_dim = 512, 64
+    head_dim = kv_lora_rank + qk_rope_head_dim
+    batch_size, q_len, page_size, num_pages, topk = 2, 2, 32, 8, 128
+    total_kv_rows = num_pages * page_size
+    bmm1_scale = 1.0 / math.sqrt(192.0)
+
+    query = (
+        torch.randn(batch_size, q_len, num_heads, head_dim, device=device) * 0.5
+    ).to(torch.bfloat16)
+    kv_cache = (torch.randn(num_pages, 1, page_size, head_dim, device=device) * 0.5).to(
+        torch.bfloat16
+    )
+    idx_storage = torch.full(
+        (batch_size, q_len, topk + 8), 999999, dtype=torch.int32, device=device
+    )
+    idx_storage[..., :topk] = torch.randint(
+        0, total_kv_rows, (batch_size, q_len, topk), dtype=torch.int32, device=device
+    )
+    indices_strided = idx_storage[..., :topk]
+    assert not indices_strided.is_contiguous()
+    seq_lens = torch.full(
+        (batch_size,), total_kv_rows, dtype=torch.int32, device=device
+    )
+    workspace = torch.zeros(workspace_size, dtype=torch.uint8, device=device)
+
+    # Reference contiguous run.
+    ref_out, ref_lse = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=query,
+        kv_cache=kv_cache,
+        workspace_buffer=workspace,
+        qk_nope_head_dim=128,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_tables=indices_strided.contiguous(),
+        seq_lens=seq_lens,
+        max_seq_len=total_kv_rows,
+        sparse_mla_top_k=topk,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=1.0,
+        return_lse=True,
+        return_lse_base="basee",
+        backend="trtllm-gen",
+    )
+
+    # Non-contiguous out view backed by sentinels + non-flattenable 3D LSE view
+    # written with return_lse=False + strided sparse indices.
+    sentinel = -99.0
+    out_backing = torch.full(
+        (batch_size, q_len, num_heads + 4, kv_lora_rank),
+        sentinel,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    out_view = out_backing[:, :, :num_heads, :]
+    lse_backing = torch.full(
+        (batch_size, q_len + 1, num_heads),
+        sentinel,
+        dtype=torch.float32,
+        device=device,
+    )
+    lse_view = lse_backing[:, :q_len, :]
+    assert not out_view.is_contiguous()
+
+    ret = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=query,
+        kv_cache=kv_cache,
+        workspace_buffer=workspace,
+        qk_nope_head_dim=128,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_tables=indices_strided,
+        seq_lens=seq_lens,
+        max_seq_len=total_kv_rows,
+        sparse_mla_top_k=topk,
+        out=out_view,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=1.0,
+        lse=lse_view,
+        return_lse=False,
+        return_lse_base="basee",
+        backend="trtllm-gen",
+    )
+    assert ret is out_view
+    assert torch.equal(out_view, ref_out)
+    assert torch.equal(
+        out_backing[:, :, num_heads:, :],
+        torch.full_like(out_backing[:, :, num_heads:, :], sentinel),
+    )
+    assert torch.equal(lse_view.reshape_as(ref_lse), ref_lse)
+    assert torch.equal(
+        lse_backing[:, q_len:, :],
+        torch.full_like(lse_backing[:, q_len:, :], sentinel),
+    )
+
+    # Ragged non-contiguous output view backed by sentinels.
+    total_q = batch_size * q_len
+    ragged_backing = torch.full(
+        (total_q, num_heads + 4, kv_lora_rank),
+        sentinel,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    ragged_out = ragged_backing[:, :num_heads, :]
+    cum_q = torch.tensor([0, q_len, total_q], dtype=torch.int32, device=device)
+    ret_ragged = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=query.flatten(0, 1),
+        kv_cache=kv_cache,
+        workspace_buffer=workspace,
+        qk_nope_head_dim=128,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_tables=indices_strided.reshape(total_q, topk),
+        seq_lens=seq_lens,
+        max_seq_len=total_kv_rows,
+        sparse_mla_top_k=topk,
+        out=ragged_out,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=1.0,
+        cum_seq_lens_q=cum_q,
+        max_q_len=q_len,
+        backend="trtllm-gen",
+    )
+    assert ret_ragged is ragged_out
+    assert torch.equal(ragged_out, ref_out.flatten(0, 1))
+    assert torch.equal(
+        ragged_backing[:, num_heads:, :],
+        torch.full_like(ragged_backing[:, num_heads:, :], sentinel),
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("enable_pdl", [False, True])
+def test_trtllm_sparse_mla_vec16_pad_unpad_kernels(
+    dtype: torch.dtype, enable_pdl: bool
+) -> None:
+    """Direct GPU tests for _mla_pad_query_heads and _mla_unpad_output_heads."""
+    if (
+        not torch.cuda.is_available()
+        or get_compute_capability(torch.device("cuda"))[0] != 10
+    ):
+        pytest.skip("TRTLLM-GEN Vec16 pad/unpad test requires SM100/SM103/SM107")
+
+    from flashinfer.mla._batch_mla._backends.trtllm_gen_backend import (
+        get_trtllm_gen_fmha_module,
+    )
+
+    device = torch.device("cuda")
+    mod = get_trtllm_gen_fmha_module()
+    torch.manual_seed(123)
+
+    # 1. Exact copy + zero-tail fill on [H, padded_H) and guard-sentinel unpad on
+    #    both default and non-default streams.
+    stream = torch.cuda.Stream(device=device)
+    for use_custom_stream in (False, True):
+        ctx = (
+            torch.cuda.stream(stream)
+            if use_custom_stream
+            else torch.cuda.stream(torch.cuda.default_stream(device))
+        )
+        with ctx:
+            for src_h, dst_h, head_dim in ((96, 128, 576), (70, 96, 512)):
+                src = (torch.randn(16, src_h, head_dim, device=device) * 0.5).to(dtype)
+                dst = torch.full((16, dst_h, head_dim), 3.0, device=device).to(dtype)
+                mod._mla_pad_query_heads(src, dst, enable_pdl)
+                assert torch.equal(dst[:, :src_h, :], src)
+                assert torch.count_nonzero(dst[:, src_h:, :].float()).item() == 0
+
+                # Guard-backed contiguous aligned unpad slice (in a flat buffer).
+                n_out = 16 * src_h * head_dim
+                guard_elems = 32  # 32B/64B -> keeps 16B alignment for inner slice.
+                out_backing = torch.full(
+                    (n_out + 2 * guard_elems,), 5.0, device=device
+                ).to(dtype)
+                out_dst = out_backing[guard_elems : guard_elems + n_out].view(
+                    16, src_h, head_dim
+                )
+                assert out_dst.data_ptr() % 16 == 0
+                mod._mla_unpad_output_heads(dst, out_dst, enable_pdl)
+                assert torch.equal(out_dst, src)
+                assert torch.equal(
+                    out_backing[:guard_elems].float(),
+                    torch.full((guard_elems,), 5.0, device=device),
+                )
+                assert torch.equal(
+                    out_backing[guard_elems + n_out :].float(),
+                    torch.full((guard_elems,), 5.0, device=device),
+                )
+        if use_custom_stream:
+            stream.synchronize()
+
+    # 2. Boundary token counts including gridDim.y=65535 grid-stride wraparound.
+    for num_tokens in (0, 1, 65535, 65536, 65537):
+        src_h, dst_h, head_dim = 2, 4, 16
+        src = torch.ones((num_tokens, src_h, head_dim), device=device).to(dtype)
+        if num_tokens > 0:
+            src[-1].fill_(2.0)
+        dst = torch.full((num_tokens, dst_h, head_dim), 7.0, device=device).to(dtype)
+        mod._mla_pad_query_heads(src, dst, enable_pdl)
+        assert torch.equal(dst[:, :src_h, :], src)
+        assert torch.count_nonzero(dst[:, src_h:, :].float()).item() == 0
+
+        unpad = torch.full((num_tokens, src_h, head_dim), 9.0, device=device).to(dtype)
+        mod._mla_unpad_output_heads(dst, unpad, enable_pdl)
+        assert torch.equal(unpad, src)
+
+    # 3. Positive 32-bit copy, head_dim == 0 early return, and negative FFI validation.
+    if dtype == torch.bfloat16 and not enable_pdl:
+        f32_src = torch.randn((4, 96, 16), dtype=torch.float32, device=device)
+        f32_dst = torch.full((4, 128, 16), -3.0, dtype=torch.float32, device=device)
+        mod._mla_pad_query_heads(f32_src, f32_dst, False)
+        assert torch.equal(f32_dst[:, :96, :], f32_src)
+        assert torch.count_nonzero(f32_dst[:, 96:, :]).item() == 0
+        f32_unpad = torch.full((4, 96, 16), -5.0, dtype=torch.float32, device=device)
+        mod._mla_unpad_output_heads(f32_dst, f32_unpad, False)
+        assert torch.equal(f32_unpad, f32_src)
+
+        # head_dim == 0 reaches early return cleanly.
+        zero_d_src = torch.empty((4, 96, 0), dtype=torch.bfloat16, device=device)
+        zero_d_dst = torch.empty((4, 128, 0), dtype=torch.bfloat16, device=device)
+        mod._mla_pad_query_heads(zero_d_src, zero_d_dst, False)
+        mod._mla_unpad_output_heads(zero_d_dst, zero_d_src, False)
+
+        # Misaligned pointers (% 16 != 0).
+        flat_bad = torch.zeros(2 * 96 * 512 + 8, dtype=torch.bfloat16, device=device)
+        misaligned = flat_bad[1 : 1 + 2 * 96 * 512].view(2, 96, 512)
+        aligned_dst = torch.zeros((2, 128, 512), dtype=torch.bfloat16, device=device)
+        assert misaligned.data_ptr() % 16 != 0
+        with pytest.raises(RuntimeError):
+            mod._mla_pad_query_heads(misaligned, aligned_dst, False)
+        with pytest.raises(RuntimeError):
+            mod._mla_unpad_output_heads(aligned_dst, misaligned, False)
+
+        # Overlapping src/dst buffers (P2-8).
+        shared_buf = torch.zeros(2 * 128 * 512, dtype=torch.bfloat16, device=device)
+        ov_src = shared_buf[: 2 * 96 * 512].view(2, 96, 512)
+        ov_dst = shared_buf.view(2, 128, 512)
+        with pytest.raises(RuntimeError):
+            mod._mla_pad_query_heads(ov_src, ov_dst, False)
+        with pytest.raises(RuntimeError):
+            mod._mla_unpad_output_heads(ov_dst, ov_src, False)
+
+        # Mismatched dtypes, non-contiguous stride, and invalid head ordering.
+        fp8_dst = torch.zeros((2, 128, 512), dtype=torch.float8_e4m3fn, device=device)
+        with pytest.raises(RuntimeError):
+            mod._mla_pad_query_heads(ov_src, fp8_dst, False)
+        noncontig_src = torch.zeros((2, 128, 512), dtype=torch.bfloat16, device=device)[
+            :, :96, :
+        ]
+        with pytest.raises(RuntimeError):
+            mod._mla_pad_query_heads(noncontig_src, aligned_dst, False)
+        with pytest.raises(RuntimeError):
+            mod._mla_pad_query_heads(aligned_dst, ov_src.clone(), False)
+        with pytest.raises(RuntimeError):
+            mod._mla_unpad_output_heads(ov_src.clone(), aligned_dst, False)
+
+        # Unsupported dtypes (float64 / fp4).
+        f64_src = torch.zeros((2, 2, 16), dtype=torch.float64, device=device)
+        f64_dst = torch.zeros((2, 4, 16), dtype=torch.float64, device=device)
+        with pytest.raises(RuntimeError):
+            mod._mla_pad_query_heads(f64_src, f64_dst, False)
+        with pytest.raises(RuntimeError):
+            mod._mla_unpad_output_heads(f64_dst, f64_src, False)
+
+        fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+        if fp4_dtype is not None:
+            fp4_src = torch.zeros((2, 2, 32), dtype=torch.uint8, device=device).view(
+                fp4_dtype
+            )
+            fp4_dst = torch.zeros((2, 4, 32), dtype=torch.uint8, device=device).view(
+                fp4_dtype
+            )
+            with pytest.raises(RuntimeError):
+                mod._mla_pad_query_heads(fp4_src, fp4_dst, False)
+
+
+def test_trtllm_sparse_mla_hybrid_routing_workspace_fallback_and_cuda_graph() -> None:
+    """Verify SM-derived routing crossovers, tight-workspace fallback, and high-contrast CUDA graph."""
+    if (
+        not torch.cuda.is_available()
+        or get_compute_capability(torch.device("cuda"))[0] != 10
+    ):
+        pytest.skip(
+            "TRTLLM-GEN sparse MLA hybrid routing test requires SM100/SM103/SM107"
+        )
+
+    from flashinfer.mla._batch_mla._backends.trtllm_gen_backend import (
+        _resolve_trtllm_gen_sparse_mla_padded_heads,
+        _trtllm_gen_mla_required_workspace_bytes,
+        _trtllm_gen_usable_workspace_bytes,
+    )
+    from flashinfer.utils import get_device_sm_count
+
+    torch.manual_seed(77)
+    device = torch.device("cuda")
+    sm_count = get_device_sm_count(device)
+    kv_lora_rank, page_size, topk = 512, 64, 2048
+    num_heads = 96
+
+    def _sparse_ref_row0(q_row, kv_flat, idx_row, sm_scale, sinks=None):
+        sel = kv_flat.index_select(0, idx_row.to(torch.int64)).float()
+        logits = torch.matmul(q_row.float(), sel.T) * sm_scale
+        if sinks is not None:
+            s = sinks.float().unsqueeze(-1)
+            m = torch.maximum(logits.max(dim=-1, keepdim=True).values, s)
+            exp_kv = torch.exp(logits - m)
+            denom = exp_kv.sum(dim=-1, keepdim=True) + torch.exp(s - m)
+            out_r = torch.matmul(exp_kv / denom, sel[:, :kv_lora_rank])
+            lse_r = (m + torch.log(denom)).squeeze(-1)
+            return out_r, lse_r
+        m = logits.max(dim=-1, keepdim=True).values
+        exp_kv = torch.exp(logits - m)
+        denom = exp_kv.sum(dim=-1, keepdim=True)
+        return torch.matmul(exp_kv / denom, sel[:, :kv_lora_rank]), (
+            m + torch.log(denom)
+        ).squeeze(-1)
+
+    workspace = torch.zeros(workspace_size, dtype=torch.uint8, device=device)
+
+    # 1. SM-derived crossover cases: below-threshold (96), above-threshold (128), and BF16 D512 (128).
+    b_small = max(1, sm_count // 16)
+    b_large = sm_count // 16 + 1
+    b_d512 = sm_count // 48 + 1
+    for batch_size, qk_rope_head_dim, qk_nope_head_dim, expected_exec_h in (
+        (b_small, 64, 128, 96),
+        (b_large, 64, 128, 128),
+        (b_d512, 0, 256, 128),
+    ):
+        assert (
+            _resolve_trtllm_gen_sparse_mla_padded_heads(
+                num_heads,
+                topk,
+                usable_workspace_bytes=_trtllm_gen_usable_workspace_bytes(workspace),
+                batch_size=batch_size,
+                q_len=1,
+                kv_lora_rank=kv_lora_rank,
+                qk_rope_head_dim=qk_rope_head_dim,
+                page_size=page_size,
+                max_seq_len=topk,
+                sm_count=sm_count,
+                lse_requested=True,
+                q_dtype=torch.bfloat16,
+                kv_dtype=torch.bfloat16,
+                out_dtype=torch.bfloat16,
+            )
+            == expected_exec_h
+        )
+        head_dim = kv_lora_rank + qk_rope_head_dim
+        sm_scale = 1.0 / math.sqrt(float(qk_nope_head_dim + qk_rope_head_dim))
+        num_pages = topk // page_size
+        q = (torch.randn(batch_size, 1, num_heads, head_dim, device=device) * 0.25).to(
+            torch.bfloat16
+        )
+        kv = (torch.randn(num_pages, 1, page_size, head_dim, device=device) * 0.25).to(
+            torch.bfloat16
+        )
+        idx = (
+            torch.arange(topk, dtype=torch.int32, device=device)
+            .view(1, 1, topk)
+            .expand(batch_size, 1, topk)
+            .contiguous()
+        )
+        sl = torch.full((batch_size,), topk, dtype=torch.int32, device=device)
+        tkl = (
+            torch.full((batch_size,), topk, dtype=torch.int32, device=device)
+            if qk_rope_head_dim == 0
+            else None
+        )
+        out, lse = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q,
+            kv_cache=kv,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=qk_nope_head_dim,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=idx,
+            seq_lens=sl,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            sparse_mla_top_k_lens=tkl,
+            bmm1_scale=sm_scale,
+            bmm2_scale=1.0,
+            return_lse=True,
+            return_lse_base="basee",
+            backend="trtllm-gen",
+        )
+        ref_o, ref_l = _sparse_ref_row0(
+            q[-1, 0], kv.reshape(-1, head_dim), idx[-1, 0], sm_scale
+        )
+        torch.testing.assert_close(out[-1, 0].float(), ref_o, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(lse[-1].float(), ref_l, atol=2e-2, rtol=1e-2)
+
+    # 2. Hardware-independent tight-workspace fallback (derived from actual SM count).
+    b_ws = sm_count // 16 + 6
+    req_96 = _trtllm_gen_mla_required_workspace_bytes(
+        batch_size=b_ws,
+        q_len=1,
+        padded_heads=96,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=64,
+        page_size=page_size,
+        max_seq_len=topk,
+        sparse_mla_top_k=topk,
+        sm_count=sm_count,
+        lse_requested=True,
+    )
+    req_128 = _trtllm_gen_mla_required_workspace_bytes(
+        batch_size=b_ws,
+        q_len=1,
+        padded_heads=128,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=64,
+        page_size=page_size,
+        max_seq_len=topk,
+        sparse_mla_top_k=topk,
+        sm_count=sm_count,
+        lse_requested=True,
+    )
+    assert req_96 + 64 < req_128
+    tight_ws = torch.zeros(req_96 + 64, dtype=torch.uint8, device=device)
+    assert (
+        _resolve_trtllm_gen_sparse_mla_padded_heads(
+            num_heads,
+            topk,
+            usable_workspace_bytes=_trtllm_gen_usable_workspace_bytes(tight_ws),
+            batch_size=b_ws,
+            q_len=1,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=64,
+            page_size=page_size,
+            max_seq_len=topk,
+            sm_count=sm_count,
+            lse_requested=True,
+        )
+        == 96
+    )
+    head_dim = kv_lora_rank + 64
+    sm_scale = 1.0 / math.sqrt(192.0)
+    num_pages = topk // page_size
+    q_ws = (torch.randn(b_ws, 1, num_heads, head_dim, device=device) * 0.25).to(
+        torch.bfloat16
+    )
+    kv_ws = (torch.randn(num_pages, 1, page_size, head_dim, device=device) * 0.25).to(
+        torch.bfloat16
+    )
+    idx_ws = (
+        torch.arange(topk, dtype=torch.int32, device=device)
+        .view(1, 1, topk)
+        .expand(b_ws, 1, topk)
+        .contiguous()
+    )
+    sl_ws = torch.full((b_ws,), topk, dtype=torch.int32, device=device)
+    out_tight, lse_tight = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=q_ws,
+        kv_cache=kv_ws,
+        workspace_buffer=tight_ws,
+        qk_nope_head_dim=128,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=64,
+        block_tables=idx_ws,
+        seq_lens=sl_ws,
+        max_seq_len=topk,
+        sparse_mla_top_k=topk,
+        bmm1_scale=sm_scale,
+        bmm2_scale=1.0,
+        return_lse=True,
+        return_lse_base="basee",
+        backend="trtllm-gen",
+    )
+    ref_o_ws, ref_l_ws = _sparse_ref_row0(
+        q_ws[-1, 0], kv_ws.reshape(-1, head_dim), idx_ws[-1, 0], sm_scale
+    )
+    torch.testing.assert_close(out_tight[-1, 0].float(), ref_o_ws, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse_tight[-1].float(), ref_l_ws, atol=2e-2, rtol=1e-2)
+
+    # 3. High-contrast Vec16+2CTA (exec_heads=128) CUDA graph capture & replay (P2-7).
+    assert (
+        _resolve_trtllm_gen_sparse_mla_padded_heads(
+            num_heads,
+            topk,
+            usable_workspace_bytes=_trtllm_gen_usable_workspace_bytes(workspace),
+            batch_size=b_ws,
+            q_len=1,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=64,
+            page_size=page_size,
+            max_seq_len=topk,
+            sm_count=sm_count,
+            lse_requested=True,
+        )
+        == 128
+    )
+    kv_hc = torch.zeros(
+        (num_pages, 1, page_size, head_dim), dtype=torch.bfloat16, device=device
+    )
+    # First half of pages carry V = +2.0 keyed on rope dim 0; second half carry V = -2.0 on rope dim 1.
+    kv_hc[: num_pages // 2, ..., :kv_lora_rank] = 2.0
+    kv_hc[: num_pages // 2, ..., kv_lora_rank] = 6.0
+    kv_hc[num_pages // 2 :, ..., :kv_lora_rank] = -2.0
+    kv_hc[num_pages // 2 :, ..., kv_lora_rank + 1] = 6.0
+
+    q_buf = torch.zeros(
+        (b_ws, 1, num_heads, head_dim), dtype=torch.bfloat16, device=device
+    )
+    sinks_buf = torch.full((num_heads,), -20.0, dtype=torch.float32, device=device)
+    out_buf = torch.empty(
+        (b_ws, 1, num_heads, kv_lora_rank), dtype=torch.bfloat16, device=device
+    )
+    lse_buf = torch.empty((b_ws, num_heads), dtype=torch.float32, device=device)
+
+    def _run_graph_body():
+        flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q_buf,
+            kv_cache=kv_hc,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=64,
+            block_tables=idx_ws,
+            seq_lens=sl_ws,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            out=out_buf,
+            lse=lse_buf,
+            sinks=sinks_buf,
+            bmm1_scale=sm_scale,
+            bmm2_scale=1.0,
+            return_lse=True,
+            return_lse_base="basee",
+            backend="trtllm-gen",
+        )
+
+    _run_graph_body()
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        _run_graph_body()
+
+    for step in range(2):
+        q_buf.zero_()
+        if step == 0:
+            q_buf[..., kv_lora_rank] = 16.0
+            q_buf[..., kv_lora_rank + 1] = -16.0
+            sinks_buf.fill_(-20.0)
+        else:
+            q_buf[..., kv_lora_rank] = -16.0
+            q_buf[..., kv_lora_rank + 1] = 16.0
+            sinks_buf[: num_heads // 2] = -20.0
+            sinks_buf[num_heads // 2 :] = 100.0
+        # Fill outputs with sentinel values before replay to verify every row and head is written.
+        out_buf.fill_(-123.0)
+        lse_buf.fill_(-999.0)
+        g.replay()
+        torch.cuda.synchronize()
+        eager_o, eager_l = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q_buf.clone(),
+            kv_cache=kv_hc,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=64,
+            block_tables=idx_ws,
+            seq_lens=sl_ws,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            sinks=sinks_buf.clone(),
+            bmm1_scale=sm_scale,
+            bmm2_scale=1.0,
+            return_lse=True,
+            return_lse_base="basee",
+            backend="trtllm-gen",
+        )
+        torch.testing.assert_close(out_buf, eager_o, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(lse_buf, eager_l, atol=1e-2, rtol=1e-3)
+        if step == 0:
+            assert out_buf.float().mean().item() > 1.8
+        else:
+            assert out_buf[:, :, : num_heads // 2, :].float().mean().item() < -1.8
+            assert torch.count_nonzero(out_buf[:, :, num_heads // 2 :, :]).item() == 0
+            torch.testing.assert_close(
+                lse_buf[:, num_heads // 2 :],
+                torch.full_like(lse_buf[:, num_heads // 2 :], 100.0),
+                atol=1e-3,
+                rtol=1e-4,
+            )
+
+
+def test_trtllm_sparse_mla_misaligned_out_sink_alias_and_lse_edge_cases() -> None:
+    """Verify misaligned output views, sink/LSE alias rejection, and mixed-token/NaN LSE."""
+    if (
+        not torch.cuda.is_available()
+        or get_compute_capability(torch.device("cuda"))[0] != 10
+    ):
+        pytest.skip("TRTLLM-GEN sparse MLA edge-case test requires SM100/SM103/SM107")
+
+    device = torch.device("cuda")
+    kv_lora_rank, qk_rope_head_dim, page_size, topk = 512, 64, 64, 2048
+    head_dim = kv_lora_rank + qk_rope_head_dim
+    num_pages = topk // page_size
+    bmm1_scale = 1.0 / math.sqrt(192.0)
+    workspace = torch.zeros(workspace_size, dtype=torch.uint8, device=device)
+
+    # 1. Genuine misaligned contiguous output views (B=2, Q=2) with guard sentinels.
+    for num_heads in (95, 96):
+        q = (torch.randn(2, 2, num_heads, head_dim, device=device) * 0.25).to(
+            torch.bfloat16
+        )
+        kv = (torch.randn(num_pages, 1, page_size, head_dim, device=device) * 0.25).to(
+            torch.bfloat16
+        )
+        idx = (
+            torch.arange(topk, dtype=torch.int32, device=device)
+            .view(1, 1, topk)
+            .expand(2, 2, topk)
+            .contiguous()
+        )
+        sl = torch.full((2,), topk, dtype=torch.int32, device=device)
+        ref = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q,
+            kv_cache=kv,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=idx,
+            seq_lens=sl,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=1.0,
+            backend="trtllm-gen",
+        )
+        n_el = 2 * 2 * num_heads * kv_lora_rank
+        backing = torch.full((n_el + 8,), -11.0, dtype=torch.bfloat16, device=device)
+        misaligned_out = backing[1 : 1 + n_el].view(2, 2, num_heads, kv_lora_rank)
+        assert misaligned_out.is_contiguous() and misaligned_out.data_ptr() % 16 != 0
+        ret = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q,
+            kv_cache=kv,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=idx,
+            seq_lens=sl,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            out=misaligned_out,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=1.0,
+            backend="trtllm-gen",
+        )
+        assert ret is misaligned_out
+        assert torch.equal(misaligned_out, ref)
+        assert backing[0].item() == -11.0
+        assert torch.equal(
+            backing[1 + n_el :],
+            torch.full((7,), -11.0, dtype=torch.bfloat16, device=device),
+        )
+
+    # 2. Aliasing sinks = lse[0] must be rejected on CUDA.
+    num_heads = 96
+    q2 = torch.zeros((2, 1, num_heads, head_dim), dtype=torch.bfloat16, device=device)
+    kv2 = torch.zeros(
+        (num_pages, 1, page_size, head_dim), dtype=torch.bfloat16, device=device
+    )
+    kv2[..., :kv_lora_rank].fill_(1.0)
+    idx2 = (
+        torch.arange(topk, dtype=torch.int32, device=device)
+        .view(1, 1, topk)
+        .expand(2, 1, topk)
+        .contiguous()
+    )
+    sl2 = torch.full((2,), topk, dtype=torch.int32, device=device)
+    lse_alias = torch.zeros((2, num_heads), dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q2,
+            kv_cache=kv2,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=idx2,
+            seq_lens=sl2,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            sinks=lse_alias[0],
+            lse=lse_alias,
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+
+    # 3. Mixed-token dominance (token 0 sink=100 dominates Q=0; token 1 large finite
+    #    non-sink logits ~147.8 dominate sink=100) + NaN sink propagation.
+    q2[1, 0, :, :kv_lora_rank].fill_(4.0)
+    sinks_edge = torch.full((num_heads,), 100.0, dtype=torch.float32, device=device)
+    sinks_edge[5] = float("nan")
+    out_edge, lse_edge = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=q2,
+        kv_cache=kv2,
+        workspace_buffer=workspace,
+        qk_nope_head_dim=128,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        block_tables=idx2,
+        seq_lens=sl2,
+        max_seq_len=topk,
+        sparse_mla_top_k=topk,
+        sinks=sinks_edge,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=1.0,
+        return_lse=True,
+        return_lse_base="basee",
+        backend="trtllm-gen",
+    )
+    # Token 0, head 0: sink=100 dominates zero KV logits -> out=0, lse=100.
+    assert torch.count_nonzero(out_edge[0, 0, 0]).item() == 0
+    torch.testing.assert_close(
+        lse_edge[0, 0], torch.tensor(100.0, device=device), atol=1e-3, rtol=1e-4
+    )
+    # Token 1, head 0: KV logit = 512 * 4 * 1 / sqrt(192) ~= 147.80 dominates sink=100.
+    expected_logit = 512.0 * 4.0 * bmm1_scale
+    torch.testing.assert_close(
+        out_edge[1, 0, 0].float(),
+        torch.ones((kv_lora_rank,), device=device),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+    torch.testing.assert_close(
+        lse_edge[1, 0],
+        torch.tensor(expected_logit + math.log(topk), device=device),
+        atol=2e-1,
+        rtol=2e-3,
+    )
+    # Head 5: NaN sink propagates NaN to LSE for both tokens.
+    assert torch.all(torch.isnan(lse_edge[:, 5]))
+
+    # 4. CUDA DLPack sink/LSE aliasing, 3D staged LSE aliasing, and non-MLA decode aliasing.
+    dl_sinks = torch.from_dlpack(lse_alias[1])
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q2,
+            kv_cache=kv2,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=idx2,
+            seq_lens=sl2,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            sinks=dl_sinks,
+            lse=lse_alias,
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+
+    lse_3d_backing = torch.zeros((2, 3, num_heads), dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q2.expand(2, 2, num_heads, head_dim).contiguous(),
+            kv_cache=kv2,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=128,
+            kv_lora_rank=kv_lora_rank,
+            qk_rope_head_dim=qk_rope_head_dim,
+            block_tables=idx2.expand(2, 2, topk).contiguous(),
+            seq_lens=sl2,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            sinks=lse_3d_backing[0, 0],
+            lse=lse_3d_backing[:, :2, :],
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+
+    gqa_lse = torch.zeros((2, 8), dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+            query=torch.randn((2, 8, 128), dtype=torch.bfloat16, device=device),
+            kv_cache=torch.zeros(
+                (4, 2, 1, 16, 128), dtype=torch.bfloat16, device=device
+            ),
+            workspace_buffer=workspace,
+            block_tables=torch.zeros((2, 2), dtype=torch.int32, device=device),
+            seq_lens=torch.full((2,), 16, dtype=torch.int32, device=device),
+            max_seq_len=32,
+            bmm1_scale=1.0,
+            bmm2_scale=1.0,
+            sinks=gqa_lse[0],
+            lse=gqa_lse,
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+
+    ragged_buf = torch.zeros((4, 16), dtype=torch.float32, device=device)
+    with pytest.raises(ValueError, match="attention_sinks must be contiguous"):
+        flashinfer.prefill.trtllm_ragged_attention_deepseek(
+            query=torch.randn((4, 8, 128), dtype=torch.bfloat16, device=device),
+            key=torch.randn((4, 1, 128), dtype=torch.bfloat16, device=device),
+            value=torch.randn((4, 1, 128), dtype=torch.bfloat16, device=device),
+            workspace_buffer=workspace,
+            seq_lens=torch.tensor([2, 2], dtype=torch.int32, device=device),
+            max_q_len=2,
+            max_kv_len=2,
+            bmm1_scale=1.0,
+            bmm2_scale=1.0,
+            o_sf_scale=1.0,
+            batch_size=2,
+            window_left=-1,
+            cum_seq_lens_q=torch.tensor([0, 2, 4], dtype=torch.int32, device=device),
+            cum_seq_lens_kv=torch.tensor([0, 2, 4], dtype=torch.int32, device=device),
+            enable_pdl=False,
+            is_causal=True,
+            attention_sinks=ragged_buf[0, 1::2],
+            lse=ragged_buf[:, ::2],
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+
+
 _MLA_DECODE_AXES = {
     "layer_dimensions": supported_mla_layer_dimensions,
     "batch_size": [1, 2, 4, 16, 32, 64, 128, 256, 512, 768, 1024],

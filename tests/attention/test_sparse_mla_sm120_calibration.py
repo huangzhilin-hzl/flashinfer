@@ -620,7 +620,24 @@ def test_public_calibrate_offgrid_shape_idempotent_force(clean_cpb_state) -> Non
             profile = profiles[request.key]
             assert set(profile["buckets"]) == {str(t) for t in cpb_mod._PROFILE_T}
             if h == 80:
-                assert all(b["variant"] == 0 for b in profile["buckets"].values())
+                pf = plan_mod.prefill_variant(
+                    request.model,
+                    h,
+                    k,
+                    request.primary_page_size,
+                    False,
+                    plan_mod._PREFILL_IMPL_AUTO,
+                )
+                assert pf is plan_mod.KernelVariant.PREFILL_MG
+                for b in profile["buckets"].values():
+                    assert b["prefill_s"] is not None and b["prefill_s"] > 0
+                    assert b["prefill_absent"] is None
+                    expected_variant = (
+                        0
+                        if b["decode_s"] <= cpb_mod._CROSSOVER_MARGIN * b["prefill_s"]
+                        else int(pf)
+                    )
+                    assert b["variant"] == expected_variant
     from flashinfer.mla._sparse_mla_sm120._execution import AttentionMetadata
 
     metadata = AttentionMetadata(
