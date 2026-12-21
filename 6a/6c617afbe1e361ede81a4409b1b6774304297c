@@ -1,0 +1,24 @@
+flashinfer/jit/env.py
+  h_65d95dfcbf63bf 456-475,481-484,487-490,492-494,496-500
+flashinfer/autotuner/autotuner.py
+  h_65d95dfcbf63bf 45,1715-1731,2435-2437,3907,3915,4014-4018,4088-4122,4125-4138,4140-4144,4146,4149-4162,4164-4173,4176-4189,4191,4193,4195-4200,4202-4204,4206-4208,4210-4211,4213-4214,4216-4218,4220-4285,4287-4298,4300-4302,4305-4332,4335-4338,4340-4352,4354-4355,4358,4692-4693,4842,4851,4901,4943,4970,4990-5007,5089-5098,5440,5443-5501,5515-5526,5946-5976
+  h_65d95dfcbf63bf 4286,5399,5502-5514,5583,5642-5646,5648-5656
+tests/autotuner/test_timer_preparation.py
+  h_65d95dfcbf63bf 11,122-1303
+  h_65d95dfcbf63bf 1304-1491
+tests/cpu/jit/test_jit_env_source_checkout.py
+  h_65d95dfcbf63bf 1-91
+tests/gemm/test_mm_bf16_cute_dsl_cache.py
+  h_65d95dfcbf63bf 98,117-118,178,183-185,193,473,649
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "6a6c617afbe1e361ede81a4409b1b6774304297c",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
