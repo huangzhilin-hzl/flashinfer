@@ -1699,3 +1699,198 @@ def test_shortlist_and_winner_share_measurement_identity(
             ):
                 assert tuner.choose_one(_OP, [runner], _CONFIG, inputs)[1] == winner
         assert calls == []
+
+
+def test_v2_race_default_respects_empty_valid_tactics_and_blocklist(
+    monkeypatch, tmp_path
+):
+    """autotune_v2 must never reinstate default tactic -1 when a runner rejects
+    a profile via empty get_valid_tactics() or rejects -1 via
+    validate_tactic[_for_profile], while still racing -1 when a feasible
+    runner's non-default tactics are all blocklisted."""
+    from flashinfer.tactics_blocklist import TacticsBlocklist
+
+    class InfeasibleRunner(DummyRunner):
+        def __init__(self):
+            super().__init__(valid_tactics=())
+            self.prepared = False
+
+        def get_valid_tactics(self, inputs, profile):
+            return []
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            if do_preparation:
+                self.prepared = True
+                raise RuntimeError("infeasible runner must not be prepared")
+            return inputs[0]
+
+    class RejectDefaultRunner(DummyRunner):
+        """Models planned runners whose default tactic (-1) overflows workspace
+        while explicit split tactics remain valid."""
+
+        def __init__(self):
+            super().__init__(valid_tactics=(1,))
+
+        def validate_tactic(self, inputs, tactic):
+            return tactic in (1,)
+
+        def precompile_tactics(self, inputs, tactics, profile, **kwargs):
+            for tac in tactics:
+                if not self.validate_tactic(inputs, tac):
+                    raise ValueError(f"Unsupported tactic: {tac!r}")
+            return True
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            if not self.validate_tactic(inputs, tactic):
+                raise ValueError(f"Unsupported tactic: {tactic!r}")
+            return inputs[0]
+
+    class RejectDefaultProfileRunner(RejectDefaultRunner):
+        def validate_tactic(self, inputs, tactic):
+            return True
+
+        def validate_tactic_for_profile(self, inputs, tactic, profile):
+            return tactic in (1,)
+
+        def precompile_tactics(self, inputs, tactics, profile, **kwargs):
+            for tac in tactics:
+                if not self.validate_tactic_for_profile(inputs, tac, profile):
+                    raise ValueError(f"Unsupported profile tactic: {tac!r}")
+            return True
+
+    class RejectDefaultPrepRunner(RejectDefaultRunner):
+        """Uses the default precompile_tactics=False fallback to exercise do_preparation."""
+
+        def __init__(self):
+            super().__init__()
+            self.prepared_tactics: list[int] = []
+
+        def precompile_tactics(self, inputs, tactics, profile, **kwargs):
+            return False
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            if not self.validate_tactic(inputs, tactic):
+                raise ValueError(f"Unsupported tactic: {tactic!r}")
+            if do_preparation:
+                self.prepared_tactics.append(tactic)
+            return inputs[0]
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    profiled: list[tuple[str, int]] = []
+
+    def fake_profile(self, runner, inputs, tactic, tuning_config, **kwargs):
+        profiled.append((type(runner).__name__, tactic))
+        return 1.0
+
+    monkeypatch.setattr(AutoTuner, "_profile_single_kernel", fake_profile)
+    inputs = [torch.zeros(8, 16)]
+
+    # 1. Single infeasible runner: skipped without calling do_preparation or profiling -1.
+    reset_autotuner()
+    infeasible = InfeasibleRunner()
+    with autotune_v2(persistent_cache=False):
+        chosen, tactic = AutoTuner.get().choose_one(
+            _OP + "::infeasible_only", [infeasible], _CONFIG, inputs
+        )
+    assert chosen is infeasible and tactic == -1
+    assert not infeasible.prepared
+    assert profiled == []
+
+    # 2. Infeasible first runner + feasible second runner: second runner wins cleanly.
+    reset_autotuner()
+    infeasible = InfeasibleRunner()
+    feasible = DummyRunnerB((0,))
+    with autotune_v2(persistent_cache=False):
+        chosen, tactic = AutoTuner.get().choose_one(
+            _OP + "::infeasible_first", [infeasible, feasible], _CONFIG, inputs
+        )
+    assert chosen is feasible and tactic == 0
+    assert not infeasible.prepared
+    assert profiled == [("DummyRunnerB", 0)]
+
+    # 3. When all non-default tactics are blocklisted on a feasible runner,
+    # race_default still allows the default tactic -1 to run.
+    reset_autotuner()
+    profiled.clear()
+    monkeypatch.setattr(
+        "flashinfer.tactics_blocklist._collect_metadata",
+        lambda: {"gpu": "TestGPU"},
+    )
+    monkeypatch.setattr(
+        "flashinfer.autotuner._collect_metadata",
+        lambda: {"gpu": "TestGPU"},
+    )
+    bl_path = str(tmp_path / "block_non_default.json")
+    TacticsBlocklist.save(
+        bl_path,
+        {f"{_OP}::block_non_default::DummyRunner": [0, 1]},
+        metadata={"gpu": "TestGPU"},
+    )
+    tuner = AutoTuner.get()
+    temp_blocklist = TacticsBlocklist()
+    temp_blocklist.load(bl_path)
+    monkeypatch.setattr(tuner, "_blocklist", temp_blocklist)
+    with autotune_v2(persistent_cache=False):
+        _, tactic = tuner.choose_one(
+            f"{_OP}::block_non_default", [DummyRunner((0, 1))], _CONFIG, inputs
+        )
+    assert tactic == -1
+    assert profiled == [("DummyRunner", -1)]
+
+    # 4. Non-empty runner rejecting -1 via validate_tactic or
+    # validate_tactic_for_profile never has -1 injected by race_default or
+    # do_preparation (including during rank_tactics).
+    for suffix, runner_cls in (
+        ("reject_default", RejectDefaultRunner),
+        ("reject_default_profile", RejectDefaultProfileRunner),
+        ("reject_default_prep", RejectDefaultPrepRunner),
+    ):
+        reset_autotuner()
+        profiled.clear()
+        runner = runner_cls()
+        with autotune_v2(persistent_cache=False):
+            chosen, tactic = AutoTuner.get().choose_one(
+                f"{_OP}::{suffix}", [runner], _CONFIG, inputs
+            )
+        assert chosen is runner and tactic == 1
+        assert profiled == [(runner_cls.__name__, 1)]
+        if isinstance(runner, RejectDefaultPrepRunner):
+            assert runner.prepared_tactics == [1]
+
+        reset_autotuner()
+        profiled.clear()
+        runner = runner_cls()
+        with autotune_v2(persistent_cache=False):
+            ranked = AutoTuner.get().rank_tactics(
+                f"{_OP}::{suffix}_rank", [runner], _CONFIG, inputs, k=2
+            )
+        assert ranked == [1]
+        assert profiled == [(runner_cls.__name__, 1)]
+        if isinstance(runner, RejectDefaultPrepRunner):
+            assert runner.prepared_tactics == [1]
+    reset_autotuner()
+
+
+def test_profile_measurement_scope_isolates_nested_runners():
+    """Runner-scoped is_in_profile_measurement must isolate nested runners."""
+    from flashinfer.autotuner.autotuner import (
+        _profile_measurement_scope,
+        is_in_profile_measurement,
+    )
+
+    outer = DummyRunner((0,))
+    inner = DummyRunnerB((0,))
+    assert not is_in_profile_measurement()
+    assert not is_in_profile_measurement(outer)
+    with _profile_measurement_scope(outer):
+        assert is_in_profile_measurement()
+        assert is_in_profile_measurement(outer)
+        assert not is_in_profile_measurement(inner)
+        with _profile_measurement_scope(inner):
+            assert is_in_profile_measurement()
+            assert is_in_profile_measurement(inner)
+            assert not is_in_profile_measurement(outer)
+        assert is_in_profile_measurement(outer)
+        assert not is_in_profile_measurement(inner)
+    assert not is_in_profile_measurement()
+    assert not is_in_profile_measurement(outer)

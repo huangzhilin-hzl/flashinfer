@@ -1358,23 +1358,33 @@ _profile_measurement_thread_local = threading.local()
 
 
 @contextlib.contextmanager
-def _profile_measurement_scope():
+def _profile_measurement_scope(runner: Optional["TunableRunner"] = None):
     """Mark the calling thread as inside the autotuner's per-tactic
     measurement window.  Nested entries are honored via prev/restore so
     correctness doesn't depend on a single entry path.
     """
     prev = getattr(_profile_measurement_thread_local, "active", False)
+    prev_runner = getattr(_profile_measurement_thread_local, "runner", None)
     _profile_measurement_thread_local.active = True
+    _profile_measurement_thread_local.runner = runner
     try:
         yield
     finally:
         _profile_measurement_thread_local.active = prev
+        _profile_measurement_thread_local.runner = prev_runner
 
 
-def is_in_profile_measurement() -> bool:
+def is_in_profile_measurement(
+    runner: Optional["TunableRunner"] = None,
+) -> bool:
     """Return True iff the calling thread is currently inside the
     autotuner's per-tactic measurement window (warmup + timed run inside
     ``AutoTuner._profile_single_kernel``).
+
+    When ``runner`` is provided, additionally require that ``runner`` is the
+    exact runner instance being measured in the active scope so nested calls
+    into another op during profiling do not mistake themselves for the active
+    profiled runner.
 
     This is *narrower* than ``AutoTuner.get().is_tuning_mode``:
 
@@ -1389,7 +1399,11 @@ def is_in_profile_measurement() -> bool:
     that the autotuner's tactic comparison is unbiased should consult
     ``is_in_profile_measurement()`` rather than ``is_tuning_mode``.
     """
-    return getattr(_profile_measurement_thread_local, "active", False)
+    if not getattr(_profile_measurement_thread_local, "active", False):
+        return False
+    if runner is None:
+        return True
+    return getattr(_profile_measurement_thread_local, "runner", None) is runner
 
 
 _tune_process_group: Optional["torch.distributed.ProcessGroup"] = None
@@ -2428,6 +2442,23 @@ class AutoTuner:
                     f"failed revalidation; treating as a cache miss."
                 )
         return ok
+
+    @staticmethod
+    def _prepare_runner_for_tactics(
+        runner: TunableRunner,
+        runner_arg_names,
+        tensors,
+        valid_tactics,
+        profile,
+        **kwargs,
+    ) -> None:
+        """Prepare a runner using an admitted tactic rather than blindly passing -1."""
+        if not valid_tactics or "do_preparation" not in runner_arg_names:
+            return
+        handled = runner.precompile_tactics(tensors, valid_tactics, profile, **kwargs)
+        if not handled:
+            prep_tactic = -1 if -1 in valid_tactics else valid_tactics[0]
+            runner(tensors, tactic=prep_tactic, do_preparation=True, **kwargs)
 
     def _drop_blocklisted_file_configs(
         self, source: str, keys: Iterable[str] | None = None
@@ -3721,15 +3752,46 @@ class AutoTuner:
                                     and r._retry_empty_tactics
                                     and not valid_tactics
                                 )
-                                valid_tactics = self._blocklist.filter(
-                                    custom_op, r, valid_tactics
-                                )
+                                # Only race the default tactic (-1) when the
+                                # runner admitted this profile (empty
+                                # get_valid_tactics signals hard infeasibility
+                                # such as insufficient workspace) and does not
+                                # reject -1 via validate_tactic[_for_profile].
+                                # Prepend -1 before blocklist filtering so a
+                                # feasible runner whose non-default tactics are
+                                # all blocklisted still races its default (-1).
                                 if (
                                     r_id == 0
                                     and race_default
+                                    and valid_tactics
                                     and -1 not in valid_tactics
                                 ):
-                                    valid_tactics = [-1, *valid_tactics]
+                                    validate_profile = getattr(
+                                        r, "validate_tactic_for_profile", None
+                                    )
+                                    validate = getattr(r, "validate_tactic", None)
+                                    default_valid = True
+                                    try:
+                                        if validate_profile is not None:
+                                            default_valid = bool(
+                                                validate_profile(tensors, -1, p)
+                                            )
+                                        elif validate is not None:
+                                            default_valid = bool(validate(tensors, -1))
+                                    except (
+                                        torch.cuda.OutOfMemoryError,
+                                        MemoryError,
+                                        _TuningGroupError,
+                                        _StickyCudaError,
+                                    ):
+                                        raise
+                                    except Exception:
+                                        default_valid = False
+                                    if default_valid:
+                                        valid_tactics = [-1, *valid_tactics]
+                                valid_tactics = self._blocklist.filter(
+                                    custom_op, r, valid_tactics
+                                )
                             except (torch.cuda.OutOfMemoryError, MemoryError):
                                 runner_preparation_oom = True
                                 tensors = None
@@ -3758,20 +3820,14 @@ class AutoTuner:
                                 return runners[0], -1
 
                             try:
-                                if (
-                                    "do_preparation" in runner_parameters[r_id]
-                                    and valid_tactics
-                                ):
-                                    handled = r.precompile_tactics(
-                                        tensors, valid_tactics, p, **kwargs
-                                    )
-                                    if not handled:
-                                        r(
-                                            tensors,
-                                            tactic=-1,
-                                            do_preparation=True,
-                                            **kwargs,
-                                        )
+                                self._prepare_runner_for_tactics(
+                                    r,
+                                    runner_parameters[r_id],
+                                    tensors,
+                                    valid_tactics,
+                                    p,
+                                    **kwargs,
+                                )
                             except (torch.cuda.OutOfMemoryError, MemoryError):
                                 runner_preparation_oom = True
                                 tensors = None
@@ -3801,14 +3857,15 @@ class AutoTuner:
                             runner_compared = not valid_tactics
                             for tac in valid_tactics:
                                 try:
-                                    time_measured = self._profile_single_kernel(
-                                        r,
-                                        tensors,
-                                        tac,
-                                        tuning_config,
-                                        input_tensor_batches=prepared_input_batches,
-                                        **kwargs,
-                                    )
+                                    with _profile_measurement_scope(r):
+                                        time_measured = self._profile_single_kernel(
+                                            r,
+                                            tensors,
+                                            tac,
+                                            tuning_config,
+                                            input_tensor_batches=prepared_input_batches,
+                                            **kwargs,
+                                        )
                                 except (torch.cuda.OutOfMemoryError, MemoryError):
                                     # Distributed autotuning: the per-tactic
                                     # all-reduce must run the same number of
@@ -4207,14 +4264,15 @@ class AutoTuner:
     ) -> float:
         """Re-time a near-tied candidate; any failure, OOM included, is inf."""
         try:
-            return self._profile_single_kernel(
-                runners[runner_id],
-                inputs,
-                tactic,
-                tuning_config,
-                input_tensor_batches=input_tensor_batches,
-                **kwargs,
-            )
+            with _profile_measurement_scope(runners[runner_id]):
+                return self._profile_single_kernel(
+                    runners[runner_id],
+                    inputs,
+                    tactic,
+                    tuning_config,
+                    input_tensor_batches=input_tensor_batches,
+                    **kwargs,
+                )
         except Exception as e:
             logger.debug(
                 f"[Autotuner]: Not keeping tactic {runners[runner_id]} {tactic}, "
@@ -4481,8 +4539,14 @@ class AutoTuner:
                 raise MemoryError("OOM during tactic-ranking candidate preparation")
 
             try:
-                if valid_tactics and "do_preparation" in runner_arg_names:
-                    runner(tensors, tactic=-1, do_preparation=True, **kwargs)
+                self._prepare_runner_for_tactics(
+                    runner,
+                    runner_arg_names,
+                    tensors,
+                    valid_tactics,
+                    profile,
+                    **kwargs,
+                )
             except (torch.cuda.OutOfMemoryError, MemoryError):
                 if _tune_process_group is None:
                     raise
@@ -4510,9 +4574,10 @@ class AutoTuner:
             scored: list[tuple[float, Any]] = []
             for tac in valid_tactics:
                 try:
-                    time_measured = self._profile_single_kernel(
-                        runner, tensors, tac, tuning_config, **kwargs
-                    )
+                    with _profile_measurement_scope(runner):
+                        time_measured = self._profile_single_kernel(
+                            runner, tensors, tac, tuning_config, **kwargs
+                        )
                 except Exception as e:
                     logger.debug(
                         f"[Autotuner]: Skipping tactic {runner} {tac} while "
@@ -4947,7 +5012,7 @@ class AutoTuner:
                         if uses_profile_arena or not tuning_config.use_cold_l2_cache
                         else [inputs]
                     )
-                with _profile_measurement_scope():
+                with _profile_measurement_scope(runner):
                     # warm up, no timing
                     for _ in range(self.warmup):
                         runner(input_tensor_batches[-1], tactic=tactic, **kwargs)
@@ -5046,7 +5111,7 @@ class AutoTuner:
         **kwargs,
     ) -> float:
         """Measure using the config and schedule from ``prepare_tactic_profile``."""
-        with self._lock:
+        with self._lock, _profile_measurement_scope(runner):
             return self._profile_single_kernel(
                 runner,
                 inputs,
@@ -5097,7 +5162,7 @@ class AutoTuner:
                     error or "CUPTI initialization failed on another tuning rank"
                 )
 
-        with _profile_measurement_scope():
+        with _profile_measurement_scope(runner):
             graph = None
             l2_flush = None
 
