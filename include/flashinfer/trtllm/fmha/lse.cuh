@@ -23,7 +23,9 @@ limitations under the License.
 
 namespace flashinfer {
 
-// md is a contiguous [num_tokens, num_heads_q] float2 buffer (max/sum per (token, head)).
+// md is a contiguous [num_tokens, md_stride_heads] float2 buffer (max/sum per (token, head)),
+// where md_stride_heads >= num_heads_q (allowing direct write-out of the first num_heads_q
+// logical heads when the FMHA kernel ran with padded query heads).
 // lse is a user-provided [num_tokens, num_heads_q] float buffer with arbitrary strides:
 // lse[token_idx, head_idx] lives at
 //     lse + token_idx * lse_stride_tokens + head_idx * lse_stride_heads.
@@ -36,17 +38,19 @@ namespace flashinfer {
 __global__ void ComputeLSEFromMDKernel(float2* __restrict__ md, float* __restrict__ lse,
                                        int num_heads_q, int64_t lse_stride_tokens, float m_scale,
                                        float lse_scale, int64_t lse_stride_heads, int n,
-                                       float const* __restrict__ attention_sinks) {
+                                       float const* __restrict__ attention_sinks,
+                                       int md_stride_heads) {
   int elem_idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (elem_idx >= n) return;
 #if (__CUDACC_VER_MAJOR__ >= 12 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900))
   asm volatile("griddepcontrol.wait;");
 #endif
-  float2 md_elem = md[elem_idx];
-  float m = md_elem.x;
-  float d = md_elem.y;
   int token_idx = elem_idx / num_heads_q;
   int head_idx = elem_idx - token_idx * num_heads_q;
+  int64_t md_idx = static_cast<int64_t>(token_idx) * md_stride_heads + head_idx;
+  float2 md_elem = md[md_idx];
+  float m = md_elem.x;
+  float d = md_elem.y;
   int64_t out_idx = static_cast<int64_t>(token_idx) * lse_stride_tokens +
                     static_cast<int64_t>(head_idx) * lse_stride_heads;
   // Prebuilt TRTLLM-GEN cubins evaluate `d = sum_i exp(logit_i - m) + exp(sink - m)` without
@@ -65,8 +69,10 @@ __global__ void ComputeLSEFromMDKernel(float2* __restrict__ md, float* __restric
 inline cudaError_t ComputeLSEFromMD(float2* md, float* lse, int num_tokens, int num_heads_q,
                                     int64_t lse_stride_tokens, float lse_scale,
                                     int64_t lse_stride_heads, bool launch_with_pdl,
-                                    cudaStream_t stream, float const* attention_sinks = nullptr) {
+                                    cudaStream_t stream, float const* attention_sinks = nullptr,
+                                    int md_stride_heads = 0) {
   int n = num_tokens * num_heads_q;
+  int const effective_md_stride = md_stride_heads > 0 ? md_stride_heads : num_heads_q;
   int num_threads = std::min(1024, UpPowerOfTwo(n));
   int num_blocks = ceil_div(n, num_threads);
   cudaLaunchConfig_t config;
@@ -83,7 +89,7 @@ inline cudaError_t ComputeLSEFromMD(float2* md, float* lse, int num_tokens, int 
 
   FLASHINFER_CUDA_CALL(cudaLaunchKernelEx(&config, ComputeLSEFromMDKernel, md, lse, num_heads_q,
                                           lse_stride_tokens, m_scale, lse_scale, lse_stride_heads,
-                                          n, attention_sinks));
+                                          n, attention_sinks, effective_md_stride));
   return cudaSuccess;
 }
 

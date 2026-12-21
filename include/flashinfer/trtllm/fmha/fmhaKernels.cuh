@@ -556,10 +556,12 @@ class TllmGenFmhaKernel {
                                             params.enable_pdl, params.stream, params.scaleSoftmax);
 
     if (params.lsePtr != nullptr) {
+      int const logicalNumHeadsQ =
+          params.mLogicalNumHeadsQ > 0 ? params.mLogicalNumHeadsQ : params.mNumHeadsQ;
       FLASHINFER_CUDA_CHECK(flashinfer::ComputeLSEFromMD(
-          params.softmaxStatsPtr, params.lsePtr, params.mSumOfSeqLensQ, params.mNumHeadsQ,
+          params.softmaxStatsPtr, params.lsePtr, params.mSumOfSeqLensQ, logicalNumHeadsQ,
           params.lseStrideTokens, params.lseScale, params.lseStrideHeads, params.enable_pdl,
-          params.stream, params.ptrAttentionSinks));
+          params.stream, params.ptrAttentionSinks, params.mNumHeadsQ));
     }
     return true;
   }
@@ -760,6 +762,8 @@ class TllmGenFmhaKernel {
       numCtasX *= 2;
       numCtasY /= (numCtasForAllHeadsQ * numCtasPerHeadDim);
     }
+    FLASHINFER_CHECK(numCtasX > 0 && numCtasY > 0 && numCtasZ > 0,
+                     "Invalid launch grid for TRTLLM-GEN FMHA: grid dimensions must be positive.");
 
     // First split the seqLenKv into multiple CTAs if the utilization is not full.
     // The number of Ctas per KV sequence.
@@ -1033,6 +1037,8 @@ class TllmGenFmhaKernel {
     // The number of Ctas.
     int const numCtas = static_cast<int32_t>(params.mBatchSize * params.mMaxSeqLenQ *
                                              flashinfer::ceil_div(params.mNumHeadsQPerKv, 16));
+    FLASHINFER_CHECK(numCtas > 0,
+                     "Invalid launch grid for MLA SwapsMmaAb check: numCtas must be positive.");
     // Compute numCtasPerSeqKv.
     int const numCtasPerSeqKv =
         std::min(maxNumCtasPerSeqKv, std::max(1, int32_t(params.mMultiProcessorCount / numCtas)));
@@ -1042,10 +1048,22 @@ class TllmGenFmhaKernel {
     return seqLenPerCtaKv <= 1024 && numCtas <= params.mMultiProcessorCount;
   }
 
+  // Return tileSizeQ = 32 for 96-head sparse MLA (3 x Q32 SwapsMmaAb CTAs along gridDim.y with
+  // zero head padding), or 0 otherwise. Narrower Q8 splits (72/88/104/120) always lose on SM103,
+  // and Q16 splits (80/112) only win at B <= 2 on select geometries while regressing sharply at
+  // B >= 4, so non-96 head counts route to fused Vec16 padding (96 or 128).
+  static int getSparseMlaMultiTileSizeQ(int numHeadsQPerKv) {
+    if (numHeadsQPerKv > 64 && numHeadsQPerKv < 128 && (numHeadsQPerKv % 32) == 0) {
+      return 32;
+    }
+    return 0;
+  }
+
   // Return the smallest shipped MLA head tile that contains a head group below 64 heads which
   // cannot serve as its own tile: non-power-of-two groups, and any group below the Q8 floor.
   // Power-of-two groups of at least 8 heads and groups with at least 128 heads return zero so
-  // callers preserve their existing heuristics; the unsupported 65-127 gap has no Q128 MLA cubin.
+  // callers preserve their existing heuristics; the unsupported 65-127 gap has no Q128 MLA cubin
+  // (96-head sparse MLA is handled earlier via getSparseMlaMultiTileSizeQ).
   static int getPaddedMlaTileSizeQ(int numHeadsQPerKv) {
     FLASHINFER_CHECK(numHeadsQPerKv > 0, "The numHeadsQPerKv must be positive, got %d.",
                      numHeadsQPerKv);
@@ -1062,6 +1080,9 @@ class TllmGenFmhaKernel {
   // Heuristics benchmarked on B200 (SM=148, sparseMlaTopK=2048).
   void selectSparseMlaGenerationKernel(RunnerParams const& params,
                                        SelectKernelParams& selectKernelParams) const {
+    // numHeadsQ == 96: SwapsMmaAbForGeneration with tileSizeQ = 32 (3 x Q32 CTAs along gridDim.y
+    //   without head padding). Other 65-127 head counts (and large-batch 96-head requests) are
+    //   padded internally to 96 or 128 via _trtllm_paged_attention_decode_mla_padded.
     // numHeadsQ <= 32 : SwapsMmaAbForGeneration
     //   Non-power-of-two head counts use one padded Q8/Q16/Q32 tile. Power-of-two head counts use
     //   tileSizeQ = numHeadsQPerKv/2 for short queries at batch=1, otherwise numHeadsQPerKv.
@@ -1078,6 +1099,14 @@ class TllmGenFmhaKernel {
 
     FmhaKernelType& kernelType = selectKernelParams.mKernelType;
     int& tileSizeQ = selectKernelParams.mTileSizeQ;
+
+    if (int const multiTileSizeQ = getSparseMlaMultiTileSizeQ(params.mNumHeadsQPerKv);
+        multiTileSizeQ != 0) {
+      kernelType = FmhaKernelType::SwapsMmaAbForGeneration;
+      tileSizeQ = multiTileSizeQ;
+      selectKernelParams.mTileSizeKv = 128;
+      return;
+    }
 
     if (params.mNumHeadsQPerKv <= 32) {
       kernelType = FmhaKernelType::SwapsMmaAbForGeneration;
