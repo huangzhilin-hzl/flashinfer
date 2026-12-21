@@ -1,0 +1,48 @@
+csrc/sparse_mla_sm120/attention_resolve.cu
+  h_65d95dfcbf63bf 83-84,204-205,209,223,229
+csrc/sparse_mla_sm120/prefill_dispatch.cu
+  h_65d95dfcbf63bf 29,120
+flashinfer/mla/_core.py
+  h_65d95dfcbf63bf 1416,1418-1423,2309-2310
+flashinfer/mla/_sparse_mla_sm120/_api.py
+  h_65d95dfcbf63bf 44-47,893
+flashinfer/mla/_sparse_mla_sm120/_policy.py
+  h_65d95dfcbf63bf 648
+include/flashinfer/attention/sparse_mla_sm120/execution/attention_params.cuh
+  h_65d95dfcbf63bf 34
+include/flashinfer/attention/sparse_mla_sm120/execution/attention_plan.h
+  h_65d95dfcbf63bf 50-61,65-81,92-96,202-216
+include/flashinfer/attention/sparse_mla_sm120/execution/prefill_launch.cuh
+  h_65d95dfcbf63bf 33-39,95-98,143-144,153-158,182-187,219-224,338-343,345-351,364-369,371-377
+include/flashinfer/attention/sparse_mla_sm120/kernels/cute_prefill/prefill_fp8.cuh
+  h_65d95dfcbf63bf 49-50,693-694,704,707,711-712,717,720,726,745-746,766-770
+include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_common.cuh
+  h_65d95dfcbf63bf 132-145
+include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_mg.cuh
+  h_65d95dfcbf63bf 33-38,83-89,92-93,97-105,275,277-278,281,284-285,772,776-777,781-799,807-809,844,857,862,870
+include/flashinfer/attention/sparse_mla_sm120/kernels/fp8_prefill/prefill_sg.cuh
+  h_65d95dfcbf63bf 68-70,124-127,163,166,169,393,468-481,483,514,518,562-566,568-569,572-575,711,720,724,1056-1069,1071,1117,1121,1134
+tests/attention/test_sparse_mla_sm120.py
+  h_65d95dfcbf63bf 4776-4777,4797,4801-4802,4887-4888
+tests/attention/test_sparse_mla_sm120_calibration.py
+  h_65d95dfcbf63bf 623-640
+tests/attention/test_sparse_mla_sm120_policy.py
+  h_65d95dfcbf63bf 90-91,100,768,784-797
+tests/attention/test_sparse_mla_sm120_precision.py
+  h_65d95dfcbf63bf 173-176,178-192
+tests/attention/test_sparse_mla_sm120_runtime_heads_prefill.py
+  h_65d95dfcbf63bf 1-1056
+tests/cpu/attention/test_sparse_mla_sm120_non_pow2_heads.py
+  h_65d95dfcbf63bf 1-252
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "4bbcb2ae19cfcc76d877e4e9cf90714b9f502aac",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
