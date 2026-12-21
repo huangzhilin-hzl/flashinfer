@@ -1,0 +1,25 @@
+include/flashinfer/activation.cuh
+  s_bff0fe3279486e::t_e792ecddd70c75 32-35,38-40,44-46,55-56,61,74-80,85,87
+flashinfer/jit/activation.py
+  s_bff0fe3279486e::t_8fb9a5afeb1e9f 29-30,41-122,124-190,192,213,215,234,238-254,257-261,263-270,272,274
+tests/utils/test_activation.py
+  s_bff0fe3279486e::t_1560db13470729 141-467
+flashinfer/activation.py
+  s_bff0fe3279486e::t_0f1e555a853bf8 74-178,180-182,186-199,201-220,247-256,263-264,302-311,318-319,353-362,369-370
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "9605cdb766947c484c8c09aad0d79d127e000fdf",
+  "prompts": {},
+  "sessions": {
+    "s_bff0fe3279486e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a297ab-eb38-70e3-93b3-b4b286ab2d2c",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
