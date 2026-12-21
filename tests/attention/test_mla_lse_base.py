@@ -914,3 +914,418 @@ def test_functional_tensor_scales_and_lse_survive_graph_replay(ragged):
             torch.testing.assert_close(
                 lse.reshape_as(expected_lse), expected_lse, rtol=1e-2, atol=1e-2
             )
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("batch_size,seq_len", [(1, 8192), (96, 256)])
+@pytest.mark.parametrize("sink_value", [100.0, 3e38])
+@pytest.mark.parametrize("lse_base", ["basee", "base2"])
+def test_trtllm_gen_mla_large_sink_lse_recovery_and_nan_propagation(
+    batch_size: int, seq_len: int, sink_value: float, lse_base: str
+):
+    """Verify large finite sinks avoid FP32 overflow and NaN sinks propagate on single-CTA and split-KV paths."""
+    device = torch.device("cuda")
+    _require_trtllm_gen(device)
+
+    num_heads = 128
+    page_size = 64
+    num_pages = seq_len // page_size
+    bmm1_scale = 1.0 / math.sqrt(192.0)
+
+    query = torch.zeros(
+        (batch_size, 1, num_heads, QK_HEAD_DIM), dtype=torch.bfloat16, device=device
+    )
+    kv_cache = torch.zeros(
+        (num_pages, 1, page_size, QK_HEAD_DIM), dtype=torch.bfloat16, device=device
+    )
+    kv_cache[..., :KV_LORA_RANK].fill_(1.0)
+    block_tables = (
+        torch.arange(num_pages, dtype=torch.int32, device=device)
+        .view(1, num_pages)
+        .expand(batch_size, num_pages)
+        .contiguous()
+    )
+    seq_lens = torch.full((batch_size,), seq_len, dtype=torch.int32, device=device)
+    sinks = torch.full((num_heads,), sink_value, dtype=torch.float32, device=device)
+    sinks[5] = float("nan")
+    if batch_size >= 2 and sink_value == 100.0:
+        # Token 1 has KV logit = 512 * 4 / sqrt(192) ~= 147.8 > sink=100.0.
+        query[1, 0, :, :KV_LORA_RANK].fill_(4.0)
+
+    out, lse = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=query,
+        kv_cache=kv_cache,
+        workspace_buffer=_workspace(device),
+        qk_nope_head_dim=QK_NOPE_HEAD_DIM,
+        kv_lora_rank=KV_LORA_RANK,
+        qk_rope_head_dim=QK_ROPE_HEAD_DIM,
+        block_tables=block_tables,
+        seq_lens=seq_lens,
+        max_seq_len=seq_len,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=1.0,
+        sinks=sinks,
+        return_lse=True,
+        return_lse_base=lse_base,
+        backend="trtllm-gen",
+    )
+
+    # Token 0, head 0: sink dominates zero KV logits -> out=0 and exact finite LSE.
+    assert torch.count_nonzero(out[0, 0, 0]).item() == 0
+    if lse_base == "basee":
+        torch.testing.assert_close(
+            lse[0, 0],
+            torch.tensor(sink_value, dtype=torch.float32, device=device),
+            rtol=1e-4,
+            atol=1e-3,
+        )
+    elif sink_value == 100.0:
+        torch.testing.assert_close(
+            lse[0, 0],
+            torch.tensor(sink_value * LOG2E, dtype=torch.float32, device=device),
+            rtol=1e-4,
+            atol=1e-3,
+        )
+    else:
+        # 3e38 * log2(e) exceeds FLT_MAX -> +inf in FP32 (never NaN).
+        assert torch.isposinf(lse[0, 0])
+
+    # Mixed-token dominance when batch_size >= 2 and sink=100.
+    if batch_size >= 2 and sink_value == 100.0:
+        expected_logit = 512.0 * 4.0 * bmm1_scale + math.log(seq_len)
+        expected_t1 = expected_logit if lse_base == "basee" else expected_logit * LOG2E
+        torch.testing.assert_close(
+            out[1, 0, 0].float(),
+            torch.ones((KV_LORA_RANK,), device=device),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        torch.testing.assert_close(
+            lse[1, 0],
+            torch.tensor(expected_t1, dtype=torch.float32, device=device),
+            rtol=2e-3,
+            atol=2e-1,
+        )
+
+    # Head 5: NaN sink propagates NaN to LSE across all tokens.
+    assert torch.all(torch.isnan(lse[:, 5]))
+
+
+@pytest.mark.arch_blackwell
+def test_trtllm_gen_mla_cuda_sink_aliasing_and_disjoint_views():
+    """Verify CUDA sink aliasing rejection (Python, DLPack, 3D staged LSE, C++ launcher) and disjoint acceptance."""
+    device = torch.device("cuda")
+    _require_trtllm_gen(device)
+
+    num_heads = 128
+    page_size = 64
+    seq_len = 256
+    num_pages = seq_len // page_size
+    bmm1_scale = 1.0 / math.sqrt(192.0)
+    workspace = _workspace(device)
+
+    query = (
+        torch.randn((2, 1, num_heads, QK_HEAD_DIM), dtype=torch.bfloat16, device=device)
+        * 0.25
+    )
+    kv_cache = (
+        torch.randn(
+            (num_pages, 1, page_size, QK_HEAD_DIM), dtype=torch.bfloat16, device=device
+        )
+        * 0.25
+    )
+    block_tables = (
+        torch.arange(num_pages, dtype=torch.int32, device=device)
+        .view(1, num_pages)
+        .expand(2, num_pages)
+        .contiguous()
+    )
+    seq_lens = torch.full((2,), seq_len, dtype=torch.int32, device=device)
+    lse_buf = torch.zeros((2, num_heads), dtype=torch.float32, device=device)
+
+    # 1. Direct slice and DLPack aliasing with lse, plus workspace aliasing.
+    for alias_sinks, pattern in (
+        (lse_buf[0], "sinks and lse must not share overlapping"),
+        (torch.from_dlpack(lse_buf[1]), "sinks and lse must not share overlapping"),
+        (
+            workspace[: num_heads * 4].view(torch.float32),
+            "sinks and workspace_buffer must not share overlapping",
+        ),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+                query=query,
+                kv_cache=kv_cache,
+                workspace_buffer=workspace,
+                qk_nope_head_dim=QK_NOPE_HEAD_DIM,
+                kv_lora_rank=KV_LORA_RANK,
+                qk_rope_head_dim=QK_ROPE_HEAD_DIM,
+                block_tables=block_tables,
+                seq_lens=seq_lens,
+                max_seq_len=seq_len,
+                bmm1_scale=bmm1_scale,
+                bmm2_scale=1.0,
+                sinks=alias_sinks,
+                lse=lse_buf,
+                return_lse=True,
+                backend="trtllm-gen",
+            )
+
+    # 2. 3D non-flattenable LSE staging: reject overlap, accept disjoint slice.
+    q2 = query.expand(2, 2, num_heads, QK_HEAD_DIM).contiguous()
+    lse_3d_backing = torch.zeros((2, 3, num_heads), dtype=torch.float32, device=device)
+    lse_3d_backing[0, 2].fill_(1.5)
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q2,
+            kv_cache=kv_cache,
+            workspace_buffer=workspace,
+            qk_nope_head_dim=QK_NOPE_HEAD_DIM,
+            kv_lora_rank=KV_LORA_RANK,
+            qk_rope_head_dim=QK_ROPE_HEAD_DIM,
+            block_tables=block_tables,
+            seq_lens=seq_lens,
+            max_seq_len=seq_len,
+            bmm1_scale=bmm1_scale,
+            bmm2_scale=1.0,
+            sinks=lse_3d_backing[0, 0],
+            lse=lse_3d_backing[:, :2, :],
+            return_lse=True,
+            backend="trtllm-gen",
+        )
+    out_3d, lse_3d_ret = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=q2,
+        kv_cache=kv_cache,
+        workspace_buffer=workspace,
+        qk_nope_head_dim=QK_NOPE_HEAD_DIM,
+        kv_lora_rank=KV_LORA_RANK,
+        qk_rope_head_dim=QK_ROPE_HEAD_DIM,
+        block_tables=block_tables,
+        seq_lens=seq_lens,
+        max_seq_len=seq_len,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=1.0,
+        sinks=lse_3d_backing[0, 2],
+        lse=lse_3d_backing[:, :2, :],
+        return_lse=True,
+        backend="trtllm-gen",
+    )
+    assert out_3d.shape == (2, 2, num_heads, KV_LORA_RANK)
+    assert torch.isfinite(lse_3d_ret).all()
+
+    # 3. Direct C++ TVM-FFI launcher rejects sinks aliasing lse or out.
+    from flashinfer.mla._batch_mla._backends.trtllm_gen_backend import (
+        get_trtllm_gen_fmha_module,
+    )
+
+    mod = get_trtllm_gen_fmha_module()
+    out_direct = torch.empty(
+        (2, 1, num_heads, KV_LORA_RANK), dtype=torch.bfloat16, device=device
+    )
+    counter = torch.zeros(65536, dtype=torch.uint8, device=device)
+    with pytest.raises(ValueError, match="sinks and lse must not share overlapping"):
+        mod.trtllm_paged_attention_decode(
+            out_direct,
+            None,
+            query.flatten(0, 1),
+            kv_cache,
+            kv_cache,
+            workspace,
+            counter,
+            block_tables,
+            seq_lens,
+            1,
+            seq_len,
+            bmm1_scale,
+            1.0,
+            -1,
+            -1,
+            0,
+            2,
+            -1,
+            0,
+            flashinfer.utils.get_device_sm_count(device),
+            False,
+            workspace.numel(),
+            lse_buf[0],
+            None,
+            None,
+            None,
+            None,
+            True,
+            lse_buf,
+            1.0,
+            lse_buf.stride(0),
+            lse_buf.stride(1),
+            False,
+            None,
+            0,
+            None,
+        )
+
+    # 4. Direct C++ launcher rejects broadcast LSE, out/lse overlap, and counter aliasing.
+    bcast_lse = torch.empty((1, num_heads), dtype=torch.float32, device=device).expand(
+        2, num_heads
+    )
+    with pytest.raises(ValueError, match="zero or negative token stride"):
+        mod.trtllm_paged_attention_decode(
+            out_direct,
+            None,
+            query.flatten(0, 1),
+            kv_cache,
+            kv_cache,
+            workspace,
+            counter,
+            block_tables,
+            seq_lens,
+            1,
+            seq_len,
+            bmm1_scale,
+            1.0,
+            -1,
+            -1,
+            0,
+            2,
+            -1,
+            0,
+            flashinfer.utils.get_device_sm_count(device),
+            False,
+            workspace.numel(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+            bcast_lse,
+            1.0,
+            bcast_lse.stride(0),
+            bcast_lse.stride(1),
+            False,
+            None,
+            0,
+            None,
+        )
+    out_lse_alias = (
+        out_direct.view(torch.float32).reshape(-1)[: 2 * num_heads].view(2, num_heads)
+    )
+    with pytest.raises(ValueError, match="out and lse must not share overlapping"):
+        mod.trtllm_paged_attention_decode(
+            out_direct,
+            None,
+            query.flatten(0, 1),
+            kv_cache,
+            kv_cache,
+            workspace,
+            counter,
+            block_tables,
+            seq_lens,
+            1,
+            seq_len,
+            bmm1_scale,
+            1.0,
+            -1,
+            -1,
+            0,
+            2,
+            -1,
+            0,
+            flashinfer.utils.get_device_sm_count(device),
+            False,
+            workspace.numel(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+            out_lse_alias,
+            1.0,
+            out_lse_alias.stride(0),
+            out_lse_alias.stride(1),
+            False,
+            None,
+            0,
+            None,
+        )
+    with pytest.raises(
+        ValueError,
+        match="sinks and multi_ctas_kv_counter_buffer must not share overlapping",
+    ):
+        mod.trtllm_paged_attention_decode(
+            out_direct,
+            None,
+            query.flatten(0, 1),
+            kv_cache,
+            kv_cache,
+            workspace,
+            counter,
+            block_tables,
+            seq_lens,
+            1,
+            seq_len,
+            bmm1_scale,
+            1.0,
+            -1,
+            -1,
+            0,
+            2,
+            -1,
+            0,
+            flashinfer.utils.get_device_sm_count(device),
+            False,
+            workspace.numel(),
+            counter[: num_heads * 4].view(torch.float32),
+            None,
+            None,
+            None,
+            None,
+            True,
+            None,
+            1.0,
+            0,
+            0,
+            False,
+            None,
+            0,
+            None,
+        )
+    with pytest.raises(ValueError, match="lse_stride_tokens must match"):
+        mod.trtllm_paged_attention_decode(
+            out_direct,
+            None,
+            query.flatten(0, 1),
+            kv_cache,
+            kv_cache,
+            workspace,
+            counter,
+            block_tables,
+            seq_lens,
+            1,
+            seq_len,
+            bmm1_scale,
+            1.0,
+            -1,
+            -1,
+            0,
+            2,
+            -1,
+            0,
+            flashinfer.utils.get_device_sm_count(device),
+            False,
+            workspace.numel(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            True,
+            lse_buf,
+            1.0,
+            lse_buf.stride(0) + 1,
+            lse_buf.stride(1),
+            False,
+            None,
+            0,
+            None,
+        )

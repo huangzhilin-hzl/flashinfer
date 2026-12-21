@@ -24,11 +24,15 @@
 #include <flashinfer/math.cuh>
 #include <flashinfer/trtllm/fmha/fmhaRunner.cuh>
 #include <flashinfer/utils.cuh>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "tvm/ffi/error.h"
 #include "tvm_ffi_utils.h"
@@ -41,6 +45,224 @@ namespace flashinfer {
 namespace {
 
 constexpr int32_t kDsv4SparseMlaSlidingWindowTopK = 128;
+
+inline void* tensor_effective_data_ptr(TensorView const& t) {
+  return static_cast<void*>(static_cast<char*>(t.data_ptr()) + t.byte_offset());
+}
+
+template <typename T = void>
+inline T* tensor_effective_ptr(TensorView const& t) {
+  return static_cast<T*>(tensor_effective_data_ptr(t));
+}
+
+inline __int128 floor_div_i128(__int128 a, __int128 b) {
+  __int128 q = a / b;
+  __int128 r = a % b;
+  return (r < 0) ? (q - 1) : q;
+}
+
+bool contiguous_range_overlaps_view(__int128 s_lo, __int128 s_hi, TensorView const& other) {
+  int64_t const elem = (static_cast<int64_t>(other.dtype().bits) * other.dtype().lanes + 7) / 8;
+  if (s_lo >= s_hi || elem <= 0) {
+    return false;
+  }
+  struct Axis {
+    __int128 stride;
+    int64_t size;
+  };
+  __int128 base =
+      static_cast<__int128>(reinterpret_cast<uintptr_t>(tensor_effective_data_ptr(other)));
+  __int128 span = 0;
+  std::vector<Axis> axes;
+  axes.reserve(static_cast<size_t>(other.ndim()));
+  for (int d = 0; d < other.ndim(); ++d) {
+    int64_t const sz = other.size(d);
+    if (sz <= 0) {
+      return false;
+    }
+    int64_t const st = other.stride(d);
+    if (sz == 1 || st == 0) {
+      continue;
+    }
+    __int128 st_bytes = static_cast<__int128>(st) * elem;
+    if (st_bytes < 0) {
+      base += static_cast<__int128>(sz - 1) * st_bytes;
+      st_bytes = -st_bytes;
+    }
+    span += static_cast<__int128>(sz - 1) * st_bytes;
+    axes.push_back(Axis{st_bytes, sz});
+  }
+  if (s_hi <= base || base + span + elem <= s_lo) {
+    return false;
+  }
+  if (other.IsContiguous()) {
+    return true;
+  }
+  std::sort(axes.begin(), axes.end(),
+            [](Axis const& a, Axis const& b) { return a.stride < b.stride; });
+  __int128 block = elem;
+  std::vector<Axis> rem;
+  for (Axis const& ax : axes) {
+    if (ax.stride == block) {
+      block *= ax.size;
+    } else {
+      rem.push_back(ax);
+    }
+  }
+  if (rem.empty()) {
+    return true;
+  }
+  std::reverse(rem.begin(), rem.end());
+  size_t const n = rem.size();
+  std::vector<__int128> sub_span(n + 1, block);
+  for (size_t i = n; i-- > 0;) {
+    sub_span[i] = static_cast<__int128>(rem[i].size - 1) * rem[i].stride + sub_span[i + 1];
+  }
+  size_t visits = 0;
+  auto visit = [&](auto&& self, size_t depth, __int128 cur) -> bool {
+    if (++visits > 16384) {
+      return true;
+    }
+    if (cur >= s_hi || cur + sub_span[depth] <= s_lo) {
+      return false;
+    }
+    if (depth == n) {
+      return true;
+    }
+    __int128 const st = rem[depth].stride;
+    int64_t const sz = rem[depth].size;
+    __int128 const child_span = sub_span[depth + 1];
+    __int128 const lo_raw = floor_div_i128(s_lo - cur - child_span, st) + 1;
+    __int128 const hi_raw = floor_div_i128(s_hi - 1 - cur, st);
+    int64_t const lo = lo_raw <= 0 ? 0 : (lo_raw >= sz ? sz : static_cast<int64_t>(lo_raw));
+    int64_t const hi = hi_raw < 0 ? -1 : (hi_raw >= sz ? sz - 1 : static_cast<int64_t>(hi_raw));
+    for (int64_t idx = lo; idx <= hi; ++idx) {
+      if (self(self, depth + 1, cur + static_cast<__int128>(idx) * st)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  return visit(visit, 0, base);
+}
+
+float* validate_and_get_attention_sinks_ptr(Optional<TensorView> const& attention_sinks,
+                                            TensorView const& query, int64_t num_qo_heads) {
+  if (!attention_sinks.has_value()) {
+    return nullptr;
+  }
+  auto const& sinks = attention_sinks.value();
+  TVM_FFI_ICHECK_EQ(sinks.dtype(), dl_float32) << "attention_sinks must be a float tensor";
+  TVM_FFI_ICHECK_EQ(sinks.ndim(), 1) << "attention_sinks must be a 1D tensor";
+  TVM_FFI_ICHECK_EQ(sinks.size(0), num_qo_heads) << "attention_sinks must have length num_qo_heads";
+  TVM_FFI_ICHECK_EQ(sinks.device().device_type, query.device().device_type)
+      << "attention_sinks must be on the same device as query";
+  TVM_FFI_ICHECK_EQ(sinks.device().device_id, query.device().device_id)
+      << "attention_sinks must be on the same device as query";
+  TVM_FFI_ICHECK(sinks.IsContiguous()) << "attention_sinks must be contiguous";
+  return static_cast<float*>(tensor_effective_data_ptr(sinks));
+}
+
+void check_2d_lse_non_overlapping(TensorView const& lse_tv, int64_t expected_rows,
+                                  int64_t expected_cols, int64_t launch_stride_tokens,
+                                  int64_t launch_stride_heads) {
+  TVM_FFI_ICHECK_EQ(lse_tv.dtype(), dl_float32) << "lse must be a float32 tensor";
+  TVM_FFI_ICHECK_EQ(lse_tv.ndim(), 2) << "lse must be a 2D tensor";
+  TVM_FFI_CHECK(lse_tv.size(0) == expected_rows && lse_tv.size(1) == expected_cols, ValueError)
+      << "lse shape mismatch: expected (" << expected_rows << ", " << expected_cols << "), got ("
+      << lse_tv.size(0) << ", " << lse_tv.size(1) << ")";
+  if (expected_rows <= 0 || expected_cols <= 0) {
+    return;
+  }
+  int64_t const st0 = lse_tv.stride(0);
+  int64_t const st1 = lse_tv.stride(1);
+  if (expected_rows > 1) {
+    TVM_FFI_CHECK(st0 > 0, ValueError)
+        << "lse must not use zero or negative token stride for trtllm-gen backend";
+    TVM_FFI_CHECK(launch_stride_tokens == st0, ValueError)
+        << "lse_stride_tokens must match lse.stride(0) for trtllm-gen backend";
+  }
+  if (expected_cols > 1) {
+    TVM_FFI_CHECK(st1 > 0, ValueError)
+        << "lse must not use zero or negative head stride for trtllm-gen backend";
+    TVM_FFI_CHECK(launch_stride_heads == st1, ValueError)
+        << "lse_stride_heads must match lse.stride(1) for trtllm-gen backend";
+  }
+  if (expected_rows > 1 && expected_cols > 1) {
+    int64_t s0 = st0, n0 = expected_rows, s1 = st1, n1 = expected_cols;
+    if (s0 > s1) {
+      std::swap(s0, s1);
+      std::swap(n0, n1);
+    }
+    int64_t const g = std::gcd(s0, s1);
+    TVM_FFI_CHECK(!((s1 / g) < n0 && (s0 / g) < n1), ValueError)
+        << "lse must not have overlapping strides for trtllm-gen backend";
+  }
+}
+
+void check_contiguous_output_and_lse_no_alias(TensorView const& out,
+                                              Optional<TensorView> const& lse,
+                                              TensorView const& workspace_buffer,
+                                              bool require_contiguous_out = true) {
+  if (require_contiguous_out) {
+    TVM_FFI_CHECK(out.IsContiguous(), ValueError)
+        << "out must be contiguous for trtllm-gen backend";
+  }
+  TVM_FFI_CHECK(workspace_buffer.IsContiguous(), ValueError)
+      << "workspace_buffer must be contiguous for trtllm-gen backend";
+  int64_t const out_elem = (static_cast<int64_t>(out.dtype().bits) * out.dtype().lanes + 7) / 8;
+  __int128 const out_lo =
+      static_cast<__int128>(reinterpret_cast<uintptr_t>(tensor_effective_data_ptr(out)));
+  __int128 const out_hi = out_lo + static_cast<__int128>(out.numel()) * out_elem;
+  int64_t const ws_elem =
+      (static_cast<int64_t>(workspace_buffer.dtype().bits) * workspace_buffer.dtype().lanes + 7) /
+      8;
+  __int128 const ws_lo = static_cast<__int128>(
+      reinterpret_cast<uintptr_t>(tensor_effective_data_ptr(workspace_buffer)));
+  __int128 const ws_hi = ws_lo + static_cast<__int128>(workspace_buffer.numel()) * ws_elem;
+  auto const out_dev = out.device();
+  if (workspace_buffer.device().device_type == out_dev.device_type &&
+      workspace_buffer.device().device_id == out_dev.device_id) {
+    TVM_FFI_CHECK(!contiguous_range_overlaps_view(ws_lo, ws_hi, out), ValueError)
+        << "workspace_buffer and out must not share overlapping memory for trtllm-gen backend";
+  }
+  if (lse.has_value()) {
+    auto const& lse_tv = lse.value();
+    if (lse_tv.device().device_type == out_dev.device_type &&
+        lse_tv.device().device_id == out_dev.device_id) {
+      TVM_FFI_CHECK(!contiguous_range_overlaps_view(out_lo, out_hi, lse_tv), ValueError)
+          << "out and lse must not share overlapping memory for trtllm-gen backend";
+    }
+    if (lse_tv.device().device_type == workspace_buffer.device().device_type &&
+        lse_tv.device().device_id == workspace_buffer.device().device_id) {
+      TVM_FFI_CHECK(!contiguous_range_overlaps_view(ws_lo, ws_hi, lse_tv), ValueError)
+          << "workspace_buffer and lse must not share overlapping memory for trtllm-gen backend";
+    }
+  }
+}
+
+void check_attention_sinks_no_alias(
+    Optional<TensorView> const& attention_sinks, float const* sinks_ptr, int64_t num_qo_heads,
+    std::initializer_list<std::pair<Optional<TensorView>, char const*>> outputs) {
+  if (!attention_sinks.has_value() || sinks_ptr == nullptr || num_qo_heads <= 0) {
+    return;
+  }
+  auto const sink_dev = attention_sinks.value().device();
+  __int128 const s_lo = static_cast<__int128>(reinterpret_cast<uintptr_t>(sinks_ptr));
+  __int128 const s_hi =
+      s_lo + static_cast<__int128>(num_qo_heads) * static_cast<__int128>(sizeof(float));
+  for (auto const& [maybe_tv, name] : outputs) {
+    if (!maybe_tv.has_value()) {
+      continue;
+    }
+    auto const& tv = maybe_tv.value();
+    if (tv.device().device_type == sink_dev.device_type &&
+        tv.device().device_id == sink_dev.device_id) {
+      TVM_FFI_CHECK(!contiguous_range_overlaps_view(s_lo, s_hi, tv), ValueError)
+          << "sinks and " << name << " must not share overlapping memory for trtllm-gen backend";
+    }
+  }
+}
 
 __global__ void RemapDsv4SparseMlaIndicesKernel(int32_t const* input, int32_t* output,
                                                 int64_t num_indices, int32_t sparse_mla_top_k,
@@ -297,6 +519,7 @@ void trtllm_paged_attention_launcher(
   runner_params.mScaleSfKv = 1.0f;  // which should be fused into bmm1_scale(k)/bmm2_scale(v/o)
   runner_params.kvSfScalePtr = nullptr;
   runner_params.scaleSoftmaxLog2 = bmm1_scale * flashinfer::math::log2e_d;
+  runner_params.scaleSoftmax = bmm1_scale;
   runner_params.scaleSoftmaxLog2Ptr = bmm1_scale_log2_ptr;
   runner_params.oSfPtr = out_scale_factor;
   runner_params.dsv4InvRopeCosSinCachePtr = dsv4_inv_rope_cos_sin_cache;
@@ -581,7 +804,7 @@ void trtllm_paged_attention_decode(
   // the cum_seq_lens_q is optional, and can be nullptr when all sequences have the same query
   // length
   int* cum_seq_lens_q_ptr =
-      cum_seq_lens_q.has_value() ? static_cast<int*>(cum_seq_lens_q.value().data_ptr()) : nullptr;
+      cum_seq_lens_q.has_value() ? tensor_effective_ptr<int>(cum_seq_lens_q.value()) : nullptr;
   // Multiply by two for FP4 tensor as it is stored as UINT8 dtype. Assume the dim is even.
   int head_dim_k = is_4bit(kv_data_type) ? key_cache.size(-1) * 2 : key_cache.size(-1);
   int head_dim_q = is_4bit(q_data_type) ? query.size(-1) * 2 : query.size(-1);
@@ -596,7 +819,8 @@ void trtllm_paged_attention_decode(
          "or (320, 256) for MLA attention, got "
       << std::to_string(head_dim_v) << " and " << std::to_string(head_dim_o);
   int max_num_blocks_per_seq = block_tables.size(-1);
-  bool is_shared_kv = key_cache.data_ptr() == value_cache.data_ptr();
+  bool is_shared_kv =
+      tensor_effective_data_ptr(key_cache) == tensor_effective_data_ptr(value_cache);
   int num_pages_in_mem_pool = is_shared_kv ? key_cache.size(0) : key_cache.size(0) * 2;
   bool is_fp4_kv = is_4bit(kv_data_type);
   int stride_idx_factor = is_fp4_kv ? 2 : 1;
@@ -624,9 +848,10 @@ void trtllm_paged_attention_decode(
         << "value_block_scales must be provided for FP4 kv cache";
   }
   const void* k_block_scales_ptr =
-      key_block_scales.has_value() ? key_block_scales.value().data_ptr() : nullptr;
-  const void* v_block_scales_ptr =
-      value_block_scales.has_value() ? value_block_scales.value().data_ptr() : nullptr;
+      key_block_scales.has_value() ? tensor_effective_data_ptr(key_block_scales.value()) : nullptr;
+  const void* v_block_scales_ptr = value_block_scales.has_value()
+                                       ? tensor_effective_data_ptr(value_block_scales.value())
+                                       : nullptr;
 
   // Read actual scale factor strides from the scale tensors (HND layout: [pages, heads, N, D/16]).
   // These are passed separately to the kernel instead of being derived from KV data strides.
@@ -643,20 +868,24 @@ void trtllm_paged_attention_decode(
 
   const auto stream = get_stream(query.device());
   void* output_sf_ptr =
-      out_scale_factor.has_value() ? out_scale_factor.value().data_ptr() : nullptr;
+      out_scale_factor.has_value() ? tensor_effective_data_ptr(out_scale_factor.value()) : nullptr;
 
-  float* attention_sinks_ptr = nullptr;
-  if (attention_sinks.has_value()) {
-    TVM_FFI_ICHECK_EQ(attention_sinks.value().dtype(), dl_float32)
-        << "attention_sinks must be a float tensor";
-    attention_sinks_ptr = static_cast<float*>(attention_sinks.value().data_ptr());
-  }
+  float* attention_sinks_ptr =
+      validate_and_get_attention_sinks_ptr(attention_sinks, query, num_qo_heads);
   float* lse_ptr = nullptr;
   if (lse.has_value()) {
-    TVM_FFI_ICHECK_EQ(lse.value().dtype(), dl_float32) << "lse must be a float32 tensor";
-    TVM_FFI_ICHECK_EQ(lse.value().ndim(), 2) << "lse must be a 2D tensor";
-    lse_ptr = static_cast<float*>(lse.value().data_ptr());
+    check_2d_lse_non_overlapping(lse.value(), sum_seq_q, num_qo_heads, lse_stride_tokens,
+                                 lse_stride_heads);
+    lse_ptr = tensor_effective_ptr<float>(lse.value());
   }
+  check_contiguous_output_and_lse_no_alias(out, lse, workspace_buffer);
+  check_attention_sinks_no_alias(
+      attention_sinks, attention_sinks_ptr, num_qo_heads,
+      {{Optional<TensorView>(out), "out"},
+       {out_scale_factor, "out_scale_factor"},
+       {lse, "lse"},
+       {Optional<TensorView>(workspace_buffer), "workspace_buffer"},
+       {Optional<TensorView>(multi_ctas_kv_counter_buffer), "multi_ctas_kv_counter_buffer"}});
   int* sparse_mla_top_k_lens_ptr = nullptr;
   if (sparse_mla_top_k_lens.has_value()) {
     auto const& top_k_lens = sparse_mla_top_k_lens.value();
@@ -670,7 +899,7 @@ void trtllm_paged_attention_decode(
     TVM_FFI_ICHECK_EQ(top_k_lens.device().device_id, query.device().device_id)
         << "sparse_mla_top_k_lens must be on the same device as query";
     TVM_FFI_ICHECK(top_k_lens.IsContiguous()) << "sparse_mla_top_k_lens must be contiguous";
-    sparse_mla_top_k_lens_ptr = static_cast<int*>(top_k_lens.data_ptr());
+    sparse_mla_top_k_lens_ptr = tensor_effective_ptr<int>(top_k_lens);
   }
   auto maybe_bmm1_scale_value = bmm1_scale.as<double>();
   auto maybe_bmm2_scale_value = bmm2_scale.as<double>();
@@ -686,11 +915,12 @@ void trtllm_paged_attention_decode(
       maybe_bmm2_scale_value.has_value() ? maybe_bmm2_scale_value.value() : 1.0;
   float* bmm1_scale_log2_ptr =
       maybe_bmm1_scale_log2_tensor.has_value()
-          ? static_cast<float*>(maybe_bmm1_scale_log2_tensor.value().data_ptr())
+          ? tensor_effective_ptr<float>(TensorView(maybe_bmm1_scale_log2_tensor.value()))
           : nullptr;
-  float* bmm2_scale_ptr = maybe_bmm2_scale_tensor.has_value()
-                              ? static_cast<float*>(maybe_bmm2_scale_tensor.value().data_ptr())
-                              : nullptr;
+  float* bmm2_scale_ptr =
+      maybe_bmm2_scale_tensor.has_value()
+          ? tensor_effective_ptr<float>(TensorView(maybe_bmm2_scale_tensor.value()))
+          : nullptr;
 
   // If threshold is zero we can fall back to standard attention to reduce overheads.
   float const skip_softmax_threshold_scale_factor_value =
@@ -783,11 +1013,13 @@ void trtllm_paged_attention_decode(
   }
 
   trtllm_paged_attention_launcher(
-      out.data_ptr(), output_sf_ptr, query.data_ptr(), key_cache.data_ptr(), value_cache.data_ptr(),
-      workspace_buffer.data_ptr(), multi_ctas_kv_counter_buffer.data_ptr(),
+      tensor_effective_data_ptr(out), output_sf_ptr, tensor_effective_data_ptr(query),
+      tensor_effective_data_ptr(key_cache), tensor_effective_data_ptr(value_cache),
+      tensor_effective_data_ptr(workspace_buffer),
+      tensor_effective_data_ptr(multi_ctas_kv_counter_buffer),
       multi_ctas_kv_counter_buffer.numel() * get_element_size(multi_ctas_kv_counter_buffer),
-      static_cast<int*>(block_tables.data_ptr()), k_block_scales_ptr, v_block_scales_ptr,
-      static_cast<int*>(seq_lens.data_ptr()), cum_seq_lens_q_ptr,
+      tensor_effective_ptr<int>(block_tables), k_block_scales_ptr, v_block_scales_ptr,
+      tensor_effective_ptr<int>(seq_lens), cum_seq_lens_q_ptr,
       /*cum_seq_lens_kv*/ nullptr, attention_sinks_ptr, lse_ptr, q_data_type, kv_data_type,
       o_data_type, TllmPagedAttentionMode::ForGen, batch_size, max_q_len, max_kv_len,
       num_pages_in_mem_pool, num_qo_heads, num_kv_heads, head_dim_q, head_dim_o, page_size,
@@ -798,7 +1030,8 @@ void trtllm_paged_attention_decode(
       /*variable_window_token_starts=*/nullptr, /*variable_window_token_ends=*/nullptr,
       sparse_mla_top_k,
       /*sliding_window_kv_pool=*/
-      is_single_pool_dynamic_sparse_mla ? key_cache.data_ptr() : nullptr, sparse_mla_top_k_lens_ptr,
+      is_single_pool_dynamic_sparse_mla ? tensor_effective_data_ptr(key_cache) : nullptr,
+      sparse_mla_top_k_lens_ptr,
       /*has_sliding_window_kv_pool=*/is_single_pool_dynamic_sparse_mla, sparse_kv_pool_rows,
       skip_softmax_threshold_scale_factor_value, skips_softmax, uses_shared_paged_kv_idx_value,
       enable_block_sparse_attention, sm_count, enable_pdl, workspace_size, k_sf_stride_heads,
@@ -840,7 +1073,8 @@ void trtllm_paged_attention_context(
       << "head_dim_v and head_dim_o must be the same, got " << std::to_string(head_dim_v) << " and "
       << std::to_string(head_dim_o);
   int max_num_blocks_per_seq = block_tables.size(-1);
-  bool is_shared_kv = key_cache.data_ptr() == value_cache.data_ptr();
+  bool is_shared_kv =
+      tensor_effective_data_ptr(key_cache) == tensor_effective_data_ptr(value_cache);
   int num_pages_in_mem_pool = is_shared_kv ? key_cache.size(0) : key_cache.size(0) * 2;
   bool is_fp4_kv = is_4bit(kv_data_type);
   int stride_idx_factor = is_fp4_kv ? 2 : 1;
@@ -868,9 +1102,10 @@ void trtllm_paged_attention_context(
         << "value_block_scales must be provided for FP4 kv cache";
   }
   const void* k_block_scales_ptr =
-      key_block_scales.has_value() ? key_block_scales.value().data_ptr() : nullptr;
-  const void* v_block_scales_ptr =
-      value_block_scales.has_value() ? value_block_scales.value().data_ptr() : nullptr;
+      key_block_scales.has_value() ? tensor_effective_data_ptr(key_block_scales.value()) : nullptr;
+  const void* v_block_scales_ptr = value_block_scales.has_value()
+                                       ? tensor_effective_data_ptr(value_block_scales.value())
+                                       : nullptr;
 
   // Read actual scale factor strides from the scale tensors (HND layout: [pages, heads, N, D/16]).
   int k_sf_stride_heads = 0, k_sf_stride_batch = 0;
@@ -886,20 +1121,24 @@ void trtllm_paged_attention_context(
 
   const auto stream = get_stream(query.device());
   void* output_sf_ptr =
-      out_scale_factor.has_value() ? out_scale_factor.value().data_ptr() : nullptr;
+      out_scale_factor.has_value() ? tensor_effective_data_ptr(out_scale_factor.value()) : nullptr;
 
-  float* attention_sinks_ptr = nullptr;
-  if (attention_sinks.has_value()) {
-    TVM_FFI_ICHECK_EQ(attention_sinks.value().dtype(), dl_float32)
-        << "attention_sinks must be a float tensor";
-    attention_sinks_ptr = static_cast<float*>(attention_sinks.value().data_ptr());
-  }
+  float* attention_sinks_ptr =
+      validate_and_get_attention_sinks_ptr(attention_sinks, query, num_qo_heads);
   float* lse_ptr = nullptr;
   if (lse.has_value()) {
-    TVM_FFI_ICHECK_EQ(lse.value().dtype(), dl_float32) << "lse must be a float32 tensor";
-    TVM_FFI_ICHECK_EQ(lse.value().ndim(), 2) << "lse must be a 2D tensor";
-    lse_ptr = static_cast<float*>(lse.value().data_ptr());
+    check_2d_lse_non_overlapping(lse.value(), sum_seq_q, num_qo_heads, lse_stride_tokens,
+                                 lse_stride_heads);
+    lse_ptr = tensor_effective_ptr<float>(lse.value());
   }
+  check_contiguous_output_and_lse_no_alias(out, lse, workspace_buffer);
+  check_attention_sinks_no_alias(
+      attention_sinks, attention_sinks_ptr, num_qo_heads,
+      {{Optional<TensorView>(out), "out"},
+       {out_scale_factor, "out_scale_factor"},
+       {lse, "lse"},
+       {Optional<TensorView>(workspace_buffer), "workspace_buffer"},
+       {Optional<TensorView>(multi_ctas_kv_counter_buffer), "multi_ctas_kv_counter_buffer"}});
 
   auto maybe_bmm1_scale_value = bmm1_scale.as<double>();
   auto maybe_bmm2_scale_value = bmm2_scale.as<double>();
@@ -915,11 +1154,12 @@ void trtllm_paged_attention_context(
       maybe_bmm2_scale_value.has_value() ? maybe_bmm2_scale_value.value() : 1.0;
   float* bmm1_scale_log2_ptr =
       maybe_bmm1_scale_log2_tensor.has_value()
-          ? static_cast<float*>(maybe_bmm1_scale_log2_tensor.value().data_ptr())
+          ? tensor_effective_ptr<float>(TensorView(maybe_bmm1_scale_log2_tensor.value()))
           : nullptr;
-  float* bmm2_scale_ptr = maybe_bmm2_scale_tensor.has_value()
-                              ? static_cast<float*>(maybe_bmm2_scale_tensor.value().data_ptr())
-                              : nullptr;
+  float* bmm2_scale_ptr =
+      maybe_bmm2_scale_tensor.has_value()
+          ? tensor_effective_ptr<float>(TensorView(maybe_bmm2_scale_tensor.value()))
+          : nullptr;
 
   // If threshold is zero we can fall back to standard attention to reduce overheads.
   float const skip_softmax_threshold_scale_factor_value =
@@ -953,18 +1193,20 @@ void trtllm_paged_attention_context(
     TVM_FFI_ICHECK_EQ(starts.device().device_id, query.device().device_id);
     TVM_FFI_ICHECK_EQ(ends.device().device_type, query.device().device_type);
     TVM_FFI_ICHECK_EQ(ends.device().device_id, query.device().device_id);
-    variable_window_token_starts_ptr = static_cast<int*>(starts.data_ptr());
-    variable_window_token_ends_ptr = static_cast<int*>(ends.data_ptr());
+    variable_window_token_starts_ptr = tensor_effective_ptr<int>(starts);
+    variable_window_token_ends_ptr = tensor_effective_ptr<int>(ends);
   }
   trtllm_paged_attention_launcher(
-      out.data_ptr(), output_sf_ptr, query.data_ptr(), key_cache.data_ptr(), value_cache.data_ptr(),
-      workspace_buffer.data_ptr(), multi_ctas_kv_counter_buffer.data_ptr(),
+      tensor_effective_data_ptr(out), output_sf_ptr, tensor_effective_data_ptr(query),
+      tensor_effective_data_ptr(key_cache), tensor_effective_data_ptr(value_cache),
+      tensor_effective_data_ptr(workspace_buffer),
+      tensor_effective_data_ptr(multi_ctas_kv_counter_buffer),
       multi_ctas_kv_counter_buffer.numel() * get_element_size(multi_ctas_kv_counter_buffer),
-      static_cast<int*>(block_tables.data_ptr()), k_block_scales_ptr, v_block_scales_ptr,
-      static_cast<int*>(seq_lens.data_ptr()),
-      /*cum_seq_lens_q=*/static_cast<int*>(cum_seq_lens_q.data_ptr()),
-      /*cum_seq_lens_kv=*/static_cast<int*>(cum_seq_lens_kv.data_ptr()), attention_sinks_ptr,
-      lse_ptr, q_data_type, kv_data_type, o_data_type, TllmPagedAttentionMode::Context, batch_size,
+      tensor_effective_ptr<int>(block_tables), k_block_scales_ptr, v_block_scales_ptr,
+      tensor_effective_ptr<int>(seq_lens),
+      /*cum_seq_lens_q=*/tensor_effective_ptr<int>(cum_seq_lens_q),
+      /*cum_seq_lens_kv=*/tensor_effective_ptr<int>(cum_seq_lens_kv), attention_sinks_ptr, lse_ptr,
+      q_data_type, kv_data_type, o_data_type, TllmPagedAttentionMode::Context, batch_size,
       max_q_len, max_kv_len, num_pages_in_mem_pool, num_qo_heads, num_kv_heads, head_dim_q,
       head_dim_o, page_size, q_stride_tokens, q_stride_heads, kv_stride_keys_values,
       kv_stride_heads, kv_stride_batch, max_num_blocks_per_seq, bmm1_scale_value, bmm2_scale_value,
@@ -1030,6 +1272,7 @@ void trtllm_ragged_attention_launcher(
   runner_params.outputScale = bmm2_scale;
   runner_params.outputScalePtr = bmm2_scale_ptr;
   runner_params.scaleSoftmaxLog2 = bmm1_scale * flashinfer::math::log2e_d;
+  runner_params.scaleSoftmax = bmm1_scale;
   runner_params.scaleSoftmaxLog2Ptr = bmm1_scale_log2_ptr;
   runner_params.mScaleSfO = o_sf_scale;
   // FlashInfer does not expose chunked attention; zero disables it. The downstream chunked paths
@@ -1118,35 +1361,37 @@ void trtllm_ragged_attention(
     Optional<TensorView> sage_attn_sfs_p, Optional<TensorView> sage_attn_sfs_v,
     int64_t num_elts_per_sage_attn_blk_q, int64_t num_elts_per_sage_attn_blk_k,
     int64_t num_elts_per_sage_attn_blk_p, int64_t num_elts_per_sage_attn_blk_v) {
-  float* attention_sinks_ptr = nullptr;
-  if (attention_sinks.has_value()) {
-    TVM_FFI_ICHECK_EQ(attention_sinks.value().dtype(), dl_float32)
-        << "attention_sinks must be a float tensor";
-    attention_sinks_ptr = static_cast<float*>(attention_sinks.value().data_ptr());
-  }
-  float* lse_ptr = nullptr;
-  int64_t lse_stride_tokens = 0;
-  int64_t lse_stride_heads = 0;
-  if (lse.has_value()) {
-    TVM_FFI_ICHECK_EQ(lse.value().dtype(), dl_float32) << "lse must be a float32 tensor";
-    TVM_FFI_ICHECK_EQ(lse.value().ndim(), 2) << "lse must be a 2D tensor";
-    lse_ptr = static_cast<float*>(lse.value().data_ptr());
-    lse_stride_tokens = lse.value().stride(0);
-    lse_stride_heads = lse.value().stride(1);
-  }
   TVM_FFI_ICHECK_EQ(out.ndim(), 3) << "out must be a 3D tensor";
   TVM_FFI_ICHECK_EQ(query.ndim(), 3) << "query must be a 3D tensor";
   TVM_FFI_ICHECK_EQ(key.ndim(), 3) << "key must be a 3D tensor";
   TVM_FFI_ICHECK_EQ(value.ndim(), 3) << "value must be a 3D tensor";
+
+  int num_qo_heads = query.size(1);
+  int sum_seq_q = query.size(0);
+  float* attention_sinks_ptr =
+      validate_and_get_attention_sinks_ptr(attention_sinks, query, num_qo_heads);
+  float* lse_ptr = nullptr;
+  int64_t lse_stride_tokens = 0;
+  int64_t lse_stride_heads = 0;
+  if (lse.has_value()) {
+    lse_stride_tokens = lse.value().stride(0);
+    lse_stride_heads = lse.value().stride(1);
+    check_2d_lse_non_overlapping(lse.value(), sum_seq_q, num_qo_heads, lse_stride_tokens,
+                                 lse_stride_heads);
+    lse_ptr = tensor_effective_ptr<float>(lse.value());
+  }
+  check_contiguous_output_and_lse_no_alias(out, lse, workspace_buffer);
+  check_attention_sinks_no_alias(attention_sinks, attention_sinks_ptr, num_qo_heads,
+                                 {{Optional<TensorView>(out), "out"},
+                                  {lse, "lse"},
+                                  {Optional<TensorView>(workspace_buffer), "workspace_buffer"}});
 
   auto q_data_type = dl_dtype_to_tllm_data_type(query.dtype());
   auto k_data_type = dl_dtype_to_tllm_data_type(key.dtype());
   auto v_data_type = dl_dtype_to_tllm_data_type(value.dtype());
   auto o_data_type = dl_dtype_to_tllm_data_type(out.dtype());
   const auto stream = get_stream(query.device());
-  int num_qo_heads = query.size(1);
   int num_kv_heads = key.size(1);
-  int sum_seq_q = query.size(0);
   int sum_seq_kv = key.size(0);
   int head_dim_qk = query.size(2);
   int head_dim_v = value.size(2);
@@ -1162,16 +1407,16 @@ void trtllm_ragged_attention(
 
   // SageAttention scaling factor pointers.
   const float* sage_attn_sfs_q_ptr =
-      sage_attn_sfs_q.has_value() ? static_cast<const float*>(sage_attn_sfs_q.value().data_ptr())
+      sage_attn_sfs_q.has_value() ? tensor_effective_ptr<const float>(sage_attn_sfs_q.value())
                                   : nullptr;
   const float* sage_attn_sfs_k_ptr =
-      sage_attn_sfs_k.has_value() ? static_cast<const float*>(sage_attn_sfs_k.value().data_ptr())
+      sage_attn_sfs_k.has_value() ? tensor_effective_ptr<const float>(sage_attn_sfs_k.value())
                                   : nullptr;
   const float* sage_attn_sfs_p_ptr =
-      sage_attn_sfs_p.has_value() ? static_cast<const float*>(sage_attn_sfs_p.value().data_ptr())
+      sage_attn_sfs_p.has_value() ? tensor_effective_ptr<const float>(sage_attn_sfs_p.value())
                                   : nullptr;
   const float* sage_attn_sfs_v_ptr =
-      sage_attn_sfs_v.has_value() ? static_cast<const float*>(sage_attn_sfs_v.value().data_ptr())
+      sage_attn_sfs_v.has_value() ? tensor_effective_ptr<const float>(sage_attn_sfs_v.value())
                                   : nullptr;
 
   auto maybe_bmm1_scale_value = bmm1_scale.as<double>();
@@ -1188,11 +1433,12 @@ void trtllm_ragged_attention(
       maybe_bmm2_scale_value.has_value() ? maybe_bmm2_scale_value.value() : 1.0;
   float* bmm1_scale_log2_ptr =
       maybe_bmm1_scale_log2_tensor.has_value()
-          ? static_cast<float*>(maybe_bmm1_scale_log2_tensor.value().data_ptr())
+          ? tensor_effective_ptr<float>(TensorView(maybe_bmm1_scale_log2_tensor.value()))
           : nullptr;
-  float* bmm2_scale_ptr = maybe_bmm2_scale_tensor.has_value()
-                              ? static_cast<float*>(maybe_bmm2_scale_tensor.value().data_ptr())
-                              : nullptr;
+  float* bmm2_scale_ptr =
+      maybe_bmm2_scale_tensor.has_value()
+          ? tensor_effective_ptr<float>(TensorView(maybe_bmm2_scale_tensor.value()))
+          : nullptr;
 
   // If threshold is zero we can fall back to standard attention to reduce overheads.
   float const skip_softmax_threshold_scale_factor_value =
@@ -1202,9 +1448,10 @@ void trtllm_ragged_attention(
   bool const uses_spcompress_value = uses_spcompress.value_or(false);
 
   trtllm_ragged_attention_launcher(
-      out.data_ptr(), query.data_ptr(), key.data_ptr(), value.data_ptr(),
-      workspace_buffer.data_ptr(), static_cast<int*>(seq_lens.data_ptr()),
-      static_cast<int*>(cum_seq_lens_q.data_ptr()), static_cast<int*>(cum_seq_lens_kv.data_ptr()),
+      tensor_effective_data_ptr(out), tensor_effective_data_ptr(query),
+      tensor_effective_data_ptr(key), tensor_effective_data_ptr(value),
+      tensor_effective_data_ptr(workspace_buffer), tensor_effective_ptr<int>(seq_lens),
+      tensor_effective_ptr<int>(cum_seq_lens_q), tensor_effective_ptr<int>(cum_seq_lens_kv),
       attention_sinks_ptr, lse_ptr, q_data_type, k_data_type, v_data_type, o_data_type, max_q_len,
       max_kv_len, num_qo_heads, num_kv_heads, head_dim_qk, head_dim_v, sum_seq_q, sum_seq_kv,
       bmm1_scale_value, bmm2_scale_value, bmm1_scale_log2_ptr, bmm2_scale_ptr, o_sf_scale,
@@ -1268,7 +1515,7 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
   int const num_kv_heads = primary_kv_cache.size(-3);
   bool const is_varlen_q = cum_seq_lens_q.has_value();
   int* cum_seq_lens_q_ptr =
-      is_varlen_q ? static_cast<int*>(cum_seq_lens_q.value().data_ptr()) : nullptr;
+      is_varlen_q ? tensor_effective_ptr<int>(cum_seq_lens_q.value()) : nullptr;
   TVM_FFI_ICHECK_EQ(num_kv_heads, 1) << "DeepSeek V4 sparse MLA expects one KV head";
   if (fuses_dsv4_inv_rope_fp8_quant) {
     TVM_FFI_ICHECK_EQ(num_qo_heads, 128) << "DeepSeek V4 RopeQuant requires 128 query heads";
@@ -1350,8 +1597,8 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
           << "RopeQuant outputs and cos/sin cache must be on the same device as query";
     }
 
-    dsv4_inv_rope_cos_sin_cache_ptr = static_cast<float const*>(cos_sin_cache.data_ptr());
-    dsv4_output_scale_ptr = static_cast<float*>(output_scale.data_ptr());
+    dsv4_inv_rope_cos_sin_cache_ptr = tensor_effective_ptr<float const>(cos_sin_cache);
+    dsv4_output_scale_ptr = tensor_effective_ptr<float>(output_scale);
   }
 
   int const sparse_mla_top_k = sparse_indices.size(-1);
@@ -1372,9 +1619,12 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
       << "primary_kv_cache head dimension must be contiguous";
   TVM_FFI_ICHECK_EQ(sliding_window_kv_cache.stride(-1), 1)
       << "sliding_window_kv_cache head dimension must be contiguous";
-  TVM_FFI_ICHECK(reinterpret_cast<std::uintptr_t>(primary_kv_cache.data_ptr()) % 16 == 0)
+  TVM_FFI_ICHECK(
+      reinterpret_cast<std::uintptr_t>(tensor_effective_data_ptr(primary_kv_cache)) % 16 == 0)
       << "primary_kv_cache must be 16-byte aligned for TMA";
-  TVM_FFI_ICHECK(reinterpret_cast<std::uintptr_t>(sliding_window_kv_cache.data_ptr()) % 16 == 0)
+  TVM_FFI_ICHECK(
+      reinterpret_cast<std::uintptr_t>(tensor_effective_data_ptr(sliding_window_kv_cache)) % 16 ==
+      0)
       << "sliding_window_kv_cache must be 16-byte aligned for TMA";
 
   int const sparse_page_size = 1;
@@ -1409,31 +1659,39 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
       sliding_layout.page_size;
   int const sparse_num_pages_in_mem_pool = static_cast<int>(primary_num_rows);
 
-  int* sparse_indices_ptr = static_cast<int*>(sparse_indices.data_ptr());
+  int* sparse_indices_ptr = tensor_effective_ptr<int>(sparse_indices);
   bool const needs_index_remap =
       !sparse_indices_are_storage_offsets &&
       (primary_layout.needs_index_remap || sliding_layout.needs_index_remap);
+  float* attention_sinks_ptr =
+      validate_and_get_attention_sinks_ptr(attention_sinks, query, num_qo_heads);
+  check_contiguous_output_and_lse_no_alias(
+      out, Optional<TensorView>(), workspace_buffer,
+      /*require_contiguous_out=*/!fuses_dsv4_inv_rope_fp8_quant);
+  check_attention_sinks_no_alias(
+      attention_sinks, attention_sinks_ptr, num_qo_heads,
+      {{Optional<TensorView>(out), "out"},
+       {dsv4_output_scale, "dsv4_output_scale"},
+       {Optional<TensorView>(workspace_buffer), "workspace_buffer"},
+       {Optional<TensorView>(multi_ctas_kv_counter_buffer), "multi_ctas_kv_counter_buffer"},
+       {(needs_index_remap && sparse_indices.numel() > 0)
+            ? Optional<TensorView>(remapped_sparse_indices)
+            : Optional<TensorView>(),
+        "remapped_sparse_indices_buffer"}});
+
   auto const stream = get_stream(query.device());
   if (needs_index_remap && sparse_indices.numel() > 0) {
     int64_t const num_sparse_indices = sparse_indices.numel();
-    sparse_indices_ptr = static_cast<int*>(remapped_sparse_indices.data_ptr());
+    sparse_indices_ptr = tensor_effective_ptr<int>(remapped_sparse_indices);
 
     constexpr int32_t threads = 256;
     int32_t const blocks = static_cast<int32_t>(
         std::min<int64_t>(ceil_div(num_sparse_indices, static_cast<int64_t>(threads)), 65535));
     RemapDsv4SparseMlaIndicesKernel<<<blocks, threads, 0, stream>>>(
-        static_cast<int32_t const*>(sparse_indices.data_ptr()), sparse_indices_ptr,
-        num_sparse_indices, sparse_mla_top_k, primary_layout.page_size,
-        primary_layout.page_coordinate_stride, sliding_layout.page_size,
-        sliding_layout.page_coordinate_stride);
+        tensor_effective_ptr<int32_t const>(sparse_indices), sparse_indices_ptr, num_sparse_indices,
+        sparse_mla_top_k, primary_layout.page_size, primary_layout.page_coordinate_stride,
+        sliding_layout.page_size, sliding_layout.page_coordinate_stride);
     FLASHINFER_CUDA_CHECK(cudaGetLastError());
-  }
-
-  float* attention_sinks_ptr = nullptr;
-  if (attention_sinks.has_value()) {
-    TVM_FFI_ICHECK_EQ(attention_sinks.value().dtype(), dl_float32)
-        << "attention_sinks must be a float tensor";
-    attention_sinks_ptr = static_cast<float*>(attention_sinks.value().data_ptr());
   }
 
   auto maybe_bmm1_scale_value = bmm1_scale.as<double>();
@@ -1450,19 +1708,21 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
       maybe_bmm2_scale_value.has_value() ? maybe_bmm2_scale_value.value() : 1.0;
   float* bmm1_scale_log2_ptr =
       maybe_bmm1_scale_log2_tensor.has_value()
-          ? static_cast<float*>(maybe_bmm1_scale_log2_tensor.value().data_ptr())
+          ? tensor_effective_ptr<float>(TensorView(maybe_bmm1_scale_log2_tensor.value()))
           : nullptr;
-  float* bmm2_scale_ptr = maybe_bmm2_scale_tensor.has_value()
-                              ? static_cast<float*>(maybe_bmm2_scale_tensor.value().data_ptr())
-                              : nullptr;
+  float* bmm2_scale_ptr =
+      maybe_bmm2_scale_tensor.has_value()
+          ? tensor_effective_ptr<float>(TensorView(maybe_bmm2_scale_tensor.value()))
+          : nullptr;
 
   trtllm_paged_attention_launcher(
-      out.data_ptr(), /*out_scale_factor=*/nullptr, query.data_ptr(), primary_kv_cache.data_ptr(),
-      primary_kv_cache.data_ptr(), workspace_buffer.data_ptr(),
-      multi_ctas_kv_counter_buffer.data_ptr(),
+      tensor_effective_data_ptr(out), /*out_scale_factor=*/nullptr,
+      tensor_effective_data_ptr(query), tensor_effective_data_ptr(primary_kv_cache),
+      tensor_effective_data_ptr(primary_kv_cache), tensor_effective_data_ptr(workspace_buffer),
+      tensor_effective_data_ptr(multi_ctas_kv_counter_buffer),
       multi_ctas_kv_counter_buffer.numel() * get_element_size(multi_ctas_kv_counter_buffer),
       sparse_indices_ptr, /*k_block_scales_ptr=*/nullptr,
-      /*v_block_scales_ptr=*/nullptr, static_cast<int*>(seq_lens.data_ptr()), cum_seq_lens_q_ptr,
+      /*v_block_scales_ptr=*/nullptr, tensor_effective_ptr<int>(seq_lens), cum_seq_lens_q_ptr,
       /*cum_seq_lens_kv=*/nullptr, attention_sinks_ptr, /*lse=*/nullptr, q_data_type, kv_data_type,
       o_data_type, TllmPagedAttentionMode::ForGen, batch_size, max_q_len,
       /*max_kv_len=*/sparse_mla_top_k, sparse_num_pages_in_mem_pool, num_qo_heads, num_kv_heads,
@@ -1473,8 +1733,8 @@ void trtllm_paged_attention_decode_sparse_mla_dsv4(
       /*o_sf_scale=*/-1.0, /*o_sf_vec_size=*/-1, /*o_sf_start_index=*/0,
       /*window_left=*/127, /*window_right=*/0, sum_seq_q,
       /*variable_window_token_starts=*/nullptr, /*variable_window_token_ends=*/nullptr,
-      sparse_mla_top_k, sliding_window_kv_cache.data_ptr(),
-      static_cast<int*>(sparse_mla_top_k_lens.data_ptr()), /*has_sliding_window_kv_pool=*/true,
+      sparse_mla_top_k, tensor_effective_data_ptr(sliding_window_kv_cache),
+      tensor_effective_ptr<int>(sparse_mla_top_k_lens), /*has_sliding_window_kv_pool=*/true,
       SparseKvPoolRows{/*k=*/primary_num_rows, /*v=*/0, /*sliding_window=*/sliding_num_rows},
       /*skip_softmax_threshold_scale_factor=*/0.0f, /*skips_softmax=*/false,
       /*uses_shared_paged_kv_idx=*/true, /*enable_block_sparse_attention=*/false, sm_count,

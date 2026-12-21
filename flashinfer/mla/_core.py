@@ -61,6 +61,9 @@ from ..trace.templates.attention import (
     xqa_batch_decode_mla_trace,
 )
 from ..utils import (
+    _check_trtllm_gen_output_lse_aliasing,
+    _check_trtllm_gen_sink_aliasing,
+    _tensors_share_overlapping_memory,
     check_shape_dtype_device,
     check_trtllm_gen_sm107_only_feature,
     device_support_pdl,
@@ -80,6 +83,8 @@ from ._utils import (
     _check_mla_query_kv_shape,
     _check_mla_dense_page_table_shape,
     _check_mla_sparse_index_shape,
+    _has_overlapping_strides,
+    _normalize_optional_mla_sink,
     _round_to_seq_len_bucket,
 )
 
@@ -125,22 +130,6 @@ class _NormalizedSparseMLASegment:
     kv_cache: Optional[torch.Tensor]
     indices: torch.Tensor
     lengths: Optional[torch.Tensor]
-
-
-def _normalize_optional_mla_sink(
-    sinks: Optional[Union[List[torch.Tensor], Tuple[torch.Tensor, ...], torch.Tensor]],
-    backend_name: str,
-) -> Optional[torch.Tensor]:
-    if sinks is None:
-        return None
-    if isinstance(sinks, (list, tuple)):
-        if len(sinks) != 1:
-            raise ValueError(
-                f"{backend_name} expects sinks to be a single tensor or a "
-                f"length-1 list/tuple; got len={len(sinks)}."
-            )
-        return sinks[0]
-    return sinks
 
 
 def _sparse_mla_reshape(
@@ -2925,6 +2914,19 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         query_flat.size(1),
         sm_count,
         query.device,
+    )
+    _check_trtllm_gen_output_lse_aliasing(out, None, workspace_buffer)
+    _check_trtllm_gen_sink_aliasing(
+        sinks,
+        out=out,
+        out_scale_factor=dsv4_output_scale,
+        workspace_buffer=workspace_buffer,
+        multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+        remapped_sparse_indices_buffer=(
+            remapped_sparse_indices_buffer
+            if needs_index_remap and sparse_indices.numel() > 0
+            else None
+        ),
     )
     run_func(
         out,
@@ -5843,9 +5845,10 @@ def _select_mla_ragged_backend(
 
 def _prepare_mla_uniform_lse(
     query: torch.Tensor, lse: Optional[torch.Tensor]
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Return a flat backend view and preserve the caller's LSE object for return."""
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+    """Return a 2D backend view/staging buffer, caller's LSE object, and optional copy-back target."""
     user_lse = lse
+    copy_target: Optional[torch.Tensor] = None
     flat_lse_shape = (query.size(0) * query.size(1), query.size(2))
     nested_lse_shape = (query.size(0), query.size(1), query.size(2))
     if lse is None:
@@ -5855,19 +5858,34 @@ def _prepare_mla_uniform_lse(
         check_shape_dtype_device(
             lse, flat_lse_shape, torch.float32, query.device, "lse"
         )
+        if _has_overlapping_strides(lse):
+            raise ValueError(
+                "lse must not have overlapping, negative, or broadcast strides, "
+                f"got shape={tuple(lse.shape)} and strides={tuple(lse.stride())}."
+            )
     elif tuple(lse.shape) == nested_lse_shape:
         check_shape_dtype_device(
             lse, nested_lse_shape, torch.float32, query.device, "lse"
         )
-        # Normalize to 2D for the backend; .view shares storage so the
-        # kernel writes propagate back to user_lse automatically.
-        lse = lse.view(flat_lse_shape)
+        if _has_overlapping_strides(lse):
+            raise ValueError(
+                "lse must not have overlapping, negative, or broadcast strides, "
+                f"got shape={tuple(lse.shape)} and strides={tuple(lse.stride())}."
+            )
+        try:
+            # Prefer a zero-copy 2D view so kernel writes propagate directly.
+            lse = lse.view(flat_lse_shape)
+        except RuntimeError:
+            # Non-flattenable 3D view (e.g. backing[:, :q_len, :]): stage into
+            # a packed 2D buffer and copy back to user_lse after execution.
+            lse = torch.empty(flat_lse_shape, dtype=torch.float32, device=query.device)
+            copy_target = user_lse
     else:
         raise ValueError(
             f"lse must have shape {flat_lse_shape} or {nested_lse_shape}; "
             f"got {tuple(lse.shape)}"
         )
-    return lse, user_lse
+    return lse, user_lse, copy_target
 
 
 # Shared public-request validation, cross-backend selection/autotuning and
@@ -6583,6 +6601,10 @@ def _mla_with_kv_cache_impl(
                         query.device,
                         "lse",
                     )
+                    if _tensors_share_overlapping_memory(out, lse):
+                        raise ValueError(
+                            "out and lse must not share overlapping memory."
+                        )
 
         else:
             # Explicit TRT accepts native page-table width; auto and CuTe require alignment.
@@ -6605,8 +6627,31 @@ def _mla_with_kv_cache_impl(
             )
 
             user_lse = lse
+            lse_copy_target: Optional[torch.Tensor] = None
             if return_lse:
-                lse, user_lse = _prepare_mla_uniform_lse(query, lse)
+                lse, user_lse, lse_copy_target = _prepare_mla_uniform_lse(query, lse)
+
+            if resolved_backend == "trtllm-gen" or (
+                resolved_backend == "auto" and trtllm_gen_not_supported_reason is None
+            ):
+                _check_trtllm_gen_output_lse_aliasing(
+                    out, user_lse if return_lse else None, workspace_buffer
+                )
+                if sinks is not None:
+                    sink_for_alias = _normalize_optional_mla_sink(sinks, "trtllm-gen")
+                    _check_trtllm_gen_sink_aliasing(
+                        sink_for_alias,
+                        out=out,
+                        lse=user_lse if return_lse else None,
+                        workspace_buffer=workspace_buffer,
+                        multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
+                    )
+            elif (
+                return_lse
+                and user_lse is not None
+                and _tensors_share_overlapping_memory(out, user_lse)
+            ):
+                raise ValueError("out and lse must not share overlapping memory.")
 
             page_size = kv_cache.shape[-2]
             cute_dsl_reason = None
@@ -7028,6 +7073,8 @@ def _mla_with_kv_cache_impl(
             )
         else:
             runner(inputs=inputs, tactic=tactic)
+        if lse_copy_target is not None:
+            lse_copy_target.copy_(lse.view(lse_copy_target.shape))
         # Return the original 2D/3D caller object, or the allocated flat default.
         return (out, user_lse) if return_lse else out
     elif resolved_backend == "trtllm-gen":
