@@ -1,0 +1,36 @@
+benchmarks/routines/attention.py
+  h_65d95dfcbf63bf 4724-4732,4828,5012-5017,5021-5025,5027
+csrc/trtllm_fmha_kernel_launcher.cu
+  h_65d95dfcbf63bf 59-66,236-263,287-408,584,596-601,640-643,722-727,729-732,942-944,957,964-971,1010-1036,1209-1362,1389-1440,2130-2200,2206-2207,2209-2210
+flashinfer/mla/_batch_mla/_backends/trtllm_gen_backend.py
+  h_65d95dfcbf63bf 12,16,23-24,34,49-581,605-609,684,703-704,1034-1041,1065-1069,1132-1136,1138-1169,1223-1228,1232,1234-1237,1262-1264,1302-1303,1308,1317-1323,1329-1341,1343-1365,1369-1440,1442-1452,1454,1458-1482,1484-1611,1613-1622,1624,1626,1632-1634,1637,1641-1659,1662-1723,1803,1810-1855,1863-1865,1891,1893,1969-2155,2164-2168,2179,2184-2206
+flashinfer/mla/_core.py
+  h_65d95dfcbf63bf 2968,2971,2973-2975,3544-3597,3609-3616,3627-3628,3631-3632,3634,3636-3657,3662,5769-5774,5790,5803-5810,6642-6646,6696,6712-6717,6741,6747,6779-6794,7001-7024,7104-7112,7158-7163,7165-7176,7255-7274
+flashinfer/mla/_utils.py
+  h_65d95dfcbf63bf 109-113,138-147
+include/flashinfer/trtllm/fmha/fmhaKernels.cuh
+  h_65d95dfcbf63bf 559-560,562,564,765-766,1040-1041,1051-1061,1065-1066,1083-1085,1103-1110
+include/flashinfer/trtllm/fmha/fmhaRunnerParams.h
+  h_65d95dfcbf63bf 322-324
+include/flashinfer/trtllm/fmha/kernelParams.h
+  h_65d95dfcbf63bf 957-958,961-963
+include/flashinfer/trtllm/fmha/lse.cuh
+  h_65d95dfcbf63bf 26-28,41-42,50-53,72-73,75,92
+tests/attention/test_trtllm_gen_mla.py
+  h_65d95dfcbf63bf 1220-2129,6245-6327
+tests/cpu/attention/test_sparse_mla_non_pow2_heads.py
+  h_65d95dfcbf63bf 1-506
+tests/cpu/attention/test_trtllm_gen_sink_aliasing.py
+  h_65d95dfcbf63bf 434-437,441-450,452-463,469-472,474-479
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "e39eb06dd6a8f08ba5b2a51d4367f585b14c3029",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
