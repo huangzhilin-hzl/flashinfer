@@ -2429,6 +2429,23 @@ class AutoTuner:
                 )
         return ok
 
+    @staticmethod
+    def _prepare_runner_for_tactics(
+        runner: TunableRunner,
+        runner_arg_names,
+        tensors,
+        valid_tactics,
+        profile,
+        **kwargs,
+    ) -> None:
+        """Prepare a runner using an admitted tactic rather than blindly passing -1."""
+        if not valid_tactics or "do_preparation" not in runner_arg_names:
+            return
+        handled = runner.precompile_tactics(tensors, valid_tactics, profile, **kwargs)
+        if not handled:
+            prep_tactic = -1 if -1 in valid_tactics else valid_tactics[0]
+            runner(tensors, tactic=prep_tactic, do_preparation=True, **kwargs)
+
     def _drop_blocklisted_file_configs(
         self, source: str, keys: Iterable[str] | None = None
     ) -> int:
@@ -3721,15 +3738,46 @@ class AutoTuner:
                                     and r._retry_empty_tactics
                                     and not valid_tactics
                                 )
-                                valid_tactics = self._blocklist.filter(
-                                    custom_op, r, valid_tactics
-                                )
+                                # Only race the default tactic (-1) when the
+                                # runner admitted this profile (empty
+                                # get_valid_tactics signals hard infeasibility
+                                # such as insufficient workspace) and does not
+                                # reject -1 via validate_tactic[_for_profile].
+                                # Prepend -1 before blocklist filtering so a
+                                # feasible runner whose non-default tactics are
+                                # all blocklisted still races its default (-1).
                                 if (
                                     r_id == 0
                                     and race_default
+                                    and valid_tactics
                                     and -1 not in valid_tactics
                                 ):
-                                    valid_tactics = [-1, *valid_tactics]
+                                    validate_profile = getattr(
+                                        r, "validate_tactic_for_profile", None
+                                    )
+                                    validate = getattr(r, "validate_tactic", None)
+                                    default_valid = True
+                                    try:
+                                        if validate_profile is not None:
+                                            default_valid = bool(
+                                                validate_profile(tensors, -1, p)
+                                            )
+                                        elif validate is not None:
+                                            default_valid = bool(validate(tensors, -1))
+                                    except (
+                                        torch.cuda.OutOfMemoryError,
+                                        MemoryError,
+                                        _TuningGroupError,
+                                        _StickyCudaError,
+                                    ):
+                                        raise
+                                    except Exception:
+                                        default_valid = False
+                                    if default_valid:
+                                        valid_tactics = [-1, *valid_tactics]
+                                valid_tactics = self._blocklist.filter(
+                                    custom_op, r, valid_tactics
+                                )
                             except (torch.cuda.OutOfMemoryError, MemoryError):
                                 runner_preparation_oom = True
                                 tensors = None
@@ -3758,20 +3806,14 @@ class AutoTuner:
                                 return runners[0], -1
 
                             try:
-                                if (
-                                    "do_preparation" in runner_parameters[r_id]
-                                    and valid_tactics
-                                ):
-                                    handled = r.precompile_tactics(
-                                        tensors, valid_tactics, p, **kwargs
-                                    )
-                                    if not handled:
-                                        r(
-                                            tensors,
-                                            tactic=-1,
-                                            do_preparation=True,
-                                            **kwargs,
-                                        )
+                                self._prepare_runner_for_tactics(
+                                    r,
+                                    runner_parameters[r_id],
+                                    tensors,
+                                    valid_tactics,
+                                    p,
+                                    **kwargs,
+                                )
                             except (torch.cuda.OutOfMemoryError, MemoryError):
                                 runner_preparation_oom = True
                                 tensors = None
@@ -4481,8 +4523,14 @@ class AutoTuner:
                 raise MemoryError("OOM during tactic-ranking candidate preparation")
 
             try:
-                if valid_tactics and "do_preparation" in runner_arg_names:
-                    runner(tensors, tactic=-1, do_preparation=True, **kwargs)
+                self._prepare_runner_for_tactics(
+                    runner,
+                    runner_arg_names,
+                    tensors,
+                    valid_tactics,
+                    profile,
+                    **kwargs,
+                )
             except (torch.cuda.OutOfMemoryError, MemoryError):
                 if _tune_process_group is None:
                     raise

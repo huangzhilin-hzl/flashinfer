@@ -16,6 +16,7 @@ limitations under the License.
 
 import contextlib
 import functools
+import inspect
 import math
 import os
 import time
@@ -4590,11 +4591,52 @@ class _MlaStageOneWinnerRunner(TunableRunner):
         self.cool_down_once(inputs)
         return [winner]
 
+    def _resolve_target(self, tactic: Any) -> Tuple[TunableRunner, Any]:
+        for runner in self._runners:
+            if isinstance(tactic, tuple) and type(runner).__name__ == tactic[0]:
+                return runner, tactic[1]
+        return self._runners[0], -1
+
     def validate_tactic_for_profile(self, inputs, tactic, profile) -> bool:
         """A reused bucket stays valid while the first stage keeps its winner.
-        The default tactic ``-1`` (raced by ``autotune_v2`` contexts) beat or
-        tied Cake as well, so it stays valid."""
-        return tactic == -1 or tactic == self.profile_winner(profile)
+        The default tactic ``-1`` (raced by ``autotune_v2`` contexts) stays
+        valid only while the first-stage default runner admits the profile."""
+        if tactic == -1:
+            default_runner = self._runners[0]
+            validate_profile = getattr(
+                default_runner, "validate_tactic_for_profile", None
+            )
+            if validate_profile is not None:
+                return bool(validate_profile(inputs, -1, profile))
+            validate = getattr(default_runner, "validate_tactic", None)
+            if validate is not None:
+                return bool(validate(inputs, -1))
+            return True
+        return tactic == self.profile_winner(profile)
+
+    def precompile_tactics(self, inputs, tactics, profile, **kwargs) -> bool:
+        # Prepare only the runners actually selected in ``tactics`` so an
+        # infeasible ``self._runners[0]`` is never prepared via ``tactic=-1``.
+        grouped: Dict[int, Tuple[TunableRunner, List[Any]]] = {}
+        for tac in tactics:
+            target, target_tactic = self._resolve_target(tac)
+            entry = grouped.get(id(target))
+            if entry is None:
+                grouped[id(target)] = (target, [target_tactic])
+            else:
+                entry[1].append(target_tactic)
+        for target, target_tactics in grouped.values():
+            if "do_preparation" in inspect.signature(target.forward).parameters:
+                if not target.precompile_tactics(
+                    inputs, target_tactics, profile, **kwargs
+                ):
+                    target(
+                        inputs,
+                        tactic=target_tactics[0],
+                        do_preparation=True,
+                        **kwargs,
+                    )
+        return True
 
     def get_cache_key_extras(self, inputs):
         return tuple(
@@ -4603,13 +4645,9 @@ class _MlaStageOneWinnerRunner(TunableRunner):
         )
 
     def forward(self, inputs, tactic: Any = -1, do_preparation: bool = False, **kwargs):
-        for runner in self._runners:
-            if isinstance(tactic, tuple) and type(runner).__name__ == tactic[0]:
-                return runner(
-                    inputs, tactic=tactic[1], do_preparation=do_preparation, **kwargs
-                )
-        return self._runners[0](
-            inputs, tactic=-1, do_preparation=do_preparation, **kwargs
+        target, target_tactic = self._resolve_target(tactic)
+        return target(
+            inputs, tactic=target_tactic, do_preparation=do_preparation, **kwargs
         )
 
     def __hash__(self):
