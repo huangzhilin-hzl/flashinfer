@@ -1,0 +1,26 @@
+csrc/fmhaReduction.cu
+  h_65d95dfcbf63bf 81-142,148-149,363-372,374-375,379-381,385,393,511-512,582,616-617
+csrc/trtllm_fmha_kernel_launcher.cu
+  h_65d95dfcbf63bf 300,1034
+include/flashinfer/trtllm/fmha/fmhaKernels.cuh
+  h_65d95dfcbf63bf 556,559-562
+include/flashinfer/trtllm/fmha/fmhaReduction.h
+  h_65d95dfcbf63bf 29-30
+include/flashinfer/trtllm/fmha/fmhaRunnerParams.h
+  h_65d95dfcbf63bf 251-253
+include/flashinfer/trtllm/fmha/lse.cuh
+  h_65d95dfcbf63bf 31-35,37-39,52-59,68,82,85-86
+tests/attention/test_mla_lse_base.py
+  h_65d95dfcbf63bf 917-1011
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "3cdec0519a0db8bdfa65ae38273e00cd3792abe5",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
