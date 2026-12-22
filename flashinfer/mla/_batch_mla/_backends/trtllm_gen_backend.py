@@ -16,6 +16,8 @@ from flashinfer.autotuner import TunableRunner
 from flashinfer.jit import gen_trtllm_gen_fmha_module, setup_cubin_loader
 from flashinfer.utils import (
     _check_block_tables_shape,
+    _check_trtllm_gen_output_lse_aliasing,
+    _check_trtllm_gen_sink_aliasing,
     _get_trtllm_gen_multi_ctas_kv_counter_buffer,
     check_shape_dtype_device,
     device_support_pdl,
@@ -26,6 +28,7 @@ from flashinfer.utils import (
 )
 
 from ..._utils import (
+    _normalize_optional_mla_sink,
     _round_to_seq_len_bucket,
     _check_mla_query_kv_shape,
     _check_mla_dense_page_table_shape,
@@ -102,7 +105,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
     _is_planned: bool
     kv_cache: torch.Tensor
     _qk_nope_head_dim: int
-    sinks: Optional[List[torch.Tensor]]
+    sinks: Optional[Union[List[torch.Tensor], tuple[torch.Tensor, ...], torch.Tensor]]
     skip_softmax_threshold_scale_factor: Optional[float]
     _is_var_seq: bool
     return_lse: bool
@@ -503,6 +506,8 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                 "lse must be provided when return_lse=True for trtllm-gen planned backend runs."
             )
         if sinks is not None:
+            sinks = _normalize_optional_mla_sink(sinks, "trtllm-gen")
+            assert sinks is not None
             check_shape_dtype_device(
                 sinks,
                 (self._num_heads,),
@@ -510,6 +515,15 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                 self.device,
                 "sinks",
             )
+            _check_trtllm_gen_sink_aliasing(
+                sinks,
+                out=out,
+                lse=lse,
+                workspace_buffer=self._workspace_buffer,
+                multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
+            )
+            if not sinks.is_contiguous():
+                sinks = sinks.contiguous()
 
         resolved_bmm1_scale = self._bmm1_scale if bmm1_scale is None else bmm1_scale
         resolved_bmm2_scale = self._bmm2_scale if bmm2_scale is None else bmm2_scale
@@ -569,6 +583,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                 self.device,
                 "lse",
             )
+        _check_trtllm_gen_output_lse_aliasing(out, lse, self._workspace_buffer)
         self._execute(
             query=query,
             kv_cache=kv_cache,
@@ -608,7 +623,9 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         sparse_mla_top_k: int,
         bmm1_scale,
         bmm2_scale,
-        sinks: Optional[List[torch.Tensor]],
+        sinks: Optional[
+            Union[List[torch.Tensor], tuple[torch.Tensor, ...], torch.Tensor]
+        ],
         skip_softmax_threshold_scale_factor: Optional[float],
         enable_pdl: bool,
         is_var_seq: bool,
@@ -639,7 +656,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
         )
         backend.kv_cache = kv_cache
         backend._qk_nope_head_dim = qk_nope_head_dim
-        backend.sinks = sinks
+        backend.sinks = _normalize_optional_mla_sink(sinks, "trtllm-gen")
         backend.skip_softmax_threshold_scale_factor = (
             skip_softmax_threshold_scale_factor
         )
@@ -738,6 +755,23 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
                     query.device,
                 )
                 self._multi_ctas_kv_counter_buffer = counter_buffer
+        if not out.is_contiguous():
+            raise ValueError("out must be contiguous for trtllm-gen backend.")
+        _check_trtllm_gen_output_lse_aliasing(out, lse, self._workspace_buffer)
+        sink = _normalize_optional_mla_sink(self.sinks, "trtllm-gen")
+        if sink is not None:
+            check_shape_dtype_device(
+                sink, (num_qo_heads,), torch.float32, query.device, "sinks"
+            )
+            _check_trtllm_gen_sink_aliasing(
+                sink,
+                out=out,
+                lse=lse,
+                workspace_buffer=self._workspace_buffer,
+                multi_ctas_kv_counter_buffer=counter_buffer,
+            )
+            if not sink.is_contiguous():
+                sink = sink.contiguous()
         self._execute(
             query=query_flat,
             kv_cache=self.kv_cache,
@@ -749,7 +783,7 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             counter_buffer=counter_buffer,
             bmm1_scale=self._bmm1_scale,
             bmm2_scale=self._bmm2_scale,
-            sinks=self.sinks,
+            sinks=sink,
             cum_seq_lens_q=cum_seq_lens_q,
             skip_softmax_threshold_scale_factor=self.skip_softmax_threshold_scale_factor,
             lse=lse,
@@ -853,11 +887,8 @@ class _BatchMLAPagedAttentionTrtllmGenBackend(TunableRunner):
             return ("planned", self._planned_tuning_key)
 
         q, _, _, out = inputs[:4]
-        sinks_key = (
-            None
-            if self.sinks is None
-            else tuple((tuple(t.shape), t.dtype) for t in self.sinks)
-        )
+        sink = _normalize_optional_mla_sink(self.sinks, "trtllm-gen")
+        sinks_key = None if sink is None else ((tuple(sink.shape), sink.dtype),)
         return (
             q.dtype,
             self.kv_cache.dtype,
