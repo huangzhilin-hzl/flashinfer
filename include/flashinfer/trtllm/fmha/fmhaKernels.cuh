@@ -553,13 +553,13 @@ class TllmGenFmhaKernel {
 
     // Run the separate reduction kernel if needed.
     tensorrt_llm::kernels::runFmhaReduction(kernelMeta, kernelParams, params.mMultiProcessorCount,
-                                            params.enable_pdl, params.stream);
+                                            params.enable_pdl, params.stream, params.scaleSoftmax);
 
     if (params.lsePtr != nullptr) {
-      FLASHINFER_CUDA_CHECK(
-          flashinfer::ComputeLSEFromMD(params.softmaxStatsPtr, params.lsePtr, params.mSumOfSeqLensQ,
-                                       params.mNumHeadsQ, params.lseStrideTokens, params.lseScale,
-                                       params.lseStrideHeads, params.enable_pdl, params.stream));
+      FLASHINFER_CUDA_CHECK(flashinfer::ComputeLSEFromMD(
+          params.softmaxStatsPtr, params.lsePtr, params.mSumOfSeqLensQ, params.mNumHeadsQ,
+          params.lseStrideTokens, params.lseScale, params.lseStrideHeads, params.enable_pdl,
+          params.stream, params.ptrAttentionSinks));
     }
     return true;
   }

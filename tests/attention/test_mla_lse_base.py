@@ -914,3 +914,98 @@ def test_functional_tensor_scales_and_lse_survive_graph_replay(ragged):
             torch.testing.assert_close(
                 lse.reshape_as(expected_lse), expected_lse, rtol=1e-2, atol=1e-2
             )
+
+
+@pytest.mark.arch_blackwell
+@pytest.mark.parametrize("batch_size,seq_len", [(1, 8192), (96, 256)])
+@pytest.mark.parametrize("sink_value", [100.0, 3e38])
+@pytest.mark.parametrize("lse_base", ["basee", "base2"])
+def test_trtllm_gen_mla_large_sink_lse_recovery_and_nan_propagation(
+    batch_size: int, seq_len: int, sink_value: float, lse_base: str
+):
+    """Verify large finite sinks avoid FP32 overflow and NaN sinks propagate on single-CTA and split-KV paths."""
+    device = torch.device("cuda")
+    _require_trtllm_gen(device)
+
+    num_heads = 128
+    page_size = 64
+    num_pages = seq_len // page_size
+    bmm1_scale = 1.0 / math.sqrt(192.0)
+
+    query = torch.zeros(
+        (batch_size, 1, num_heads, QK_HEAD_DIM), dtype=torch.bfloat16, device=device
+    )
+    kv_cache = torch.zeros(
+        (num_pages, 1, page_size, QK_HEAD_DIM), dtype=torch.bfloat16, device=device
+    )
+    kv_cache[..., :KV_LORA_RANK].fill_(1.0)
+    block_tables = (
+        torch.arange(num_pages, dtype=torch.int32, device=device)
+        .view(1, num_pages)
+        .expand(batch_size, num_pages)
+        .contiguous()
+    )
+    seq_lens = torch.full((batch_size,), seq_len, dtype=torch.int32, device=device)
+    sinks = torch.full((num_heads,), sink_value, dtype=torch.float32, device=device)
+    sinks[5] = float("nan")
+    if batch_size >= 2 and sink_value == 100.0:
+        # Token 1 has KV logit = 512 * 4 / sqrt(192) ~= 147.8 > sink=100.0.
+        query[1, 0, :, :KV_LORA_RANK].fill_(4.0)
+
+    out, lse = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=query,
+        kv_cache=kv_cache,
+        workspace_buffer=_workspace(device),
+        qk_nope_head_dim=QK_NOPE_HEAD_DIM,
+        kv_lora_rank=KV_LORA_RANK,
+        qk_rope_head_dim=QK_ROPE_HEAD_DIM,
+        block_tables=block_tables,
+        seq_lens=seq_lens,
+        max_seq_len=seq_len,
+        bmm1_scale=bmm1_scale,
+        bmm2_scale=1.0,
+        sinks=sinks,
+        return_lse=True,
+        return_lse_base=lse_base,
+        backend="trtllm-gen",
+    )
+
+    # Token 0, head 0: sink dominates zero KV logits -> out=0 and exact finite LSE.
+    assert torch.count_nonzero(out[0, 0, 0]).item() == 0
+    if lse_base == "basee":
+        torch.testing.assert_close(
+            lse[0, 0],
+            torch.tensor(sink_value, dtype=torch.float32, device=device),
+            rtol=1e-4,
+            atol=1e-3,
+        )
+    elif sink_value == 100.0:
+        torch.testing.assert_close(
+            lse[0, 0],
+            torch.tensor(sink_value * LOG2E, dtype=torch.float32, device=device),
+            rtol=1e-4,
+            atol=1e-3,
+        )
+    else:
+        # 3e38 * log2(e) exceeds FLT_MAX -> +inf in FP32 (never NaN).
+        assert torch.isposinf(lse[0, 0])
+
+    # Mixed-token dominance when batch_size >= 2 and sink=100.
+    if batch_size >= 2 and sink_value == 100.0:
+        expected_logit = 512.0 * 4.0 * bmm1_scale + math.log(seq_len)
+        expected_t1 = expected_logit if lse_base == "basee" else expected_logit * LOG2E
+        torch.testing.assert_close(
+            out[1, 0, 0].float(),
+            torch.ones((KV_LORA_RANK,), device=device),
+            rtol=2e-2,
+            atol=2e-2,
+        )
+        torch.testing.assert_close(
+            lse[1, 0],
+            torch.tensor(expected_t1, dtype=torch.float32, device=device),
+            rtol=2e-3,
+            atol=2e-1,
+        )
+
+    # Head 5: NaN sink propagates NaN to LSE across all tokens.
+    assert torch.all(torch.isnan(lse[:, 5]))

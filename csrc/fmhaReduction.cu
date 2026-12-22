@@ -78,12 +78,75 @@ __device__ __forceinline__ int64_t scaleByteOffset(int32_t group, int32_t headIn
 
 }  // namespace dsv4
 
+// Merge one per-head attention sink (natural-log units) into the reduced KV softmax state.
+// Maintains:
+//   outputVals = sum_i exp(logit_i - finalMaxE) * V_i
+//   sumVal     = sinkQuantScale * (sum_i exp(logit_i - finalMaxE) + exp(sinkE - finalMaxE))
+// where sinkQuantScale is 448.f for E4M3 BMM and 1.f otherwise. Rebasing both outputVals and
+// sumVal onto max(kvMaxE, sinkE) ensures exp2f always receives a non-positive argument and never
+// overflows FP32 for large finite sinks.
+template <int32_t NumElts, bool IsE4m3Bmm>
+__device__ __forceinline__ float mergeAttentionSink(float kvMaxUnscaled, double softmaxScale_d,
+                                                    float sinkE, float& sumVal,
+                                                    float (&outputVals)[NumElts]) {
+  float constexpr sinkQuantScale = IsE4m3Bmm ? 448.f : 1.f;
+  if (isnan(sinkE) || isnan(sumVal) || (sumVal > 0.f && isnan(kvMaxUnscaled))) {
+    sumVal = isnan(sumVal) ? sumVal : (isnan(sinkE) ? sinkE : kvMaxUnscaled);
+    return sumVal;
+  }
+  bool const hasKv = sumVal > 0.f;
+  if (!hasKv) {
+#pragma unroll
+    for (int32_t ii = 0; ii < NumElts; ++ii) {
+      outputVals[ii] = 0.f;
+    }
+    if (sinkE == -INFINITY) {
+      sumVal = 0.f;
+      return -INFINITY;
+    }
+    sumVal = sinkQuantScale;
+    return sinkE;
+  }
+
+  double const kvMaxE_d = static_cast<double>(kvMaxUnscaled) * softmaxScale_d;
+  if (sinkE == -INFINITY) {
+    return static_cast<float>(kvMaxE_d);
+  }
+  if (sinkE == INFINITY) {
+#pragma unroll
+    for (int32_t ii = 0; ii < NumElts; ++ii) {
+      outputVals[ii] = 0.f;
+    }
+    sumVal = sinkQuantScale;
+    return INFINITY;
+  }
+
+  // sinkE is finite; compare both maxima in a consistent FP64 natural-log frame before applying
+  // log2(e) so extreme tied logits do not drift from FP32-rounded softmaxScaleLog2 and exp2f
+  // always receives a non-positive argument.
+  double const sinkE_d = static_cast<double>(sinkE);
+  double const diffLog2 = (kvMaxE_d - sinkE_d) * flashinfer::math::log2e_d;
+  if (sinkE_d > kvMaxE_d) {
+    float const corrScale = exp2f(static_cast<float>(diffLog2));
+#pragma unroll
+    for (int32_t ii = 0; ii < NumElts; ++ii) {
+      outputVals[ii] *= corrScale;
+    }
+    sumVal = sumVal * corrScale + sinkQuantScale;
+    return sinkE;
+  }
+  float const attentionSinkVal = exp2f(static_cast<float>(-diffLog2));
+  sumVal += attentionSinkVal * sinkQuantScale;
+  return static_cast<float>(kvMaxE_d);
+}
+
 template <int32_t TileSizePerCtaQ, int32_t HeadDimPerCta, bool IsE4m3Bmm, typename DtypeO,
           typename DtypePartialO, bool Dsv4OutputEpilogue = false>
 __global__ void __launch_bounds__(NumThreadsPerCta, 2)
     fmhaReductionKernel(KernelParams const params, bool isTokenSparse, bool groupsTokensHeadsQ,
                         bool supportsVarSparseMlaTopKLens, int32_t numCtasForReduction,
-                        int32_t numCtasForAllHeads, int32_t headDimV, int32_t numHeadDimCtasV) {
+                        int32_t numCtasForAllHeads, int32_t headDimV, int32_t numHeadDimCtasV,
+                        double hostScaleSoftmax) {
   // clang-format off
   // The shape of partialO buffer: [batchSize, numHeadCtas, numCtasQ, numCtasKv, TileSizePerCtaQ, headDimPerCta].
   // The shape of final O buffer: [batchSize, numCtasQ, numHeadsQ, headDim].
@@ -297,24 +360,29 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
       }
     }
 
-    // Update the sums with the attention sink value.
+    double const softmaxScale_d =
+        params.ptrScaleSoftmaxLog2 != nullptr
+            ? (static_cast<double>(*params.ptrScaleSoftmaxLog2) * (1.0 / flashinfer::math::log2e_d))
+            : hostScaleSoftmax;
+    float finalMaxE = (sumVal == 0.f)
+                          ? -INFINITY
+                          : static_cast<float>(static_cast<double>(maxVal) * softmaxScale_d);
+
+    // Update the sums and max with the attention sink value (rebasing partialO and sumVal when the
+    // sink exceeds the KV max so large finite sinks do not overflow exp2f).
     if (attentionSinksPtr != nullptr) {
-      float attentionSinkVal = exp2f(attentionSinksPtr[localHeadIdxO] * flashinfer::math::log2e_d -
-                                     maxVal * softmaxScaleLog2);
-      // Multiply the attention sink value by 448.f if the MMA data type is e4m3 as the sum value
-      // has also included the 448.f quantization scale.
-      sumVal += IsE4m3Bmm ? attentionSinkVal * 448.f : attentionSinkVal;
+      finalMaxE = mergeAttentionSink<NumEltsPer16BVec, IsE4m3Bmm>(
+          maxVal, softmaxScale_d, attentionSinksPtr[localHeadIdxO], sumVal, outputVals);
     }
 
     // Stores the final softmax stats values to global memory if needed (Helix attention, which
-    // splits seqLenKv across GPUs).
-    if (storesSoftmaxStats && isValidRow && headDimIdx == 0) {
-      // The softmaxScale.
-      float softmaxScale = (softmaxScaleLog2 * (1.f / flashinfer::math::log2e_d));
+    // splits seqLenKv across GPUs). Gate on headDimCtaIdxV == 0 so split-V CTAs have a unique
+    // writer per (token, head) statistics slot.
+    if (storesSoftmaxStats && isValidRow && headDimIdx == 0 && headDimCtaIdxV == 0) {
       // The sumScale to unscale the 448.f quantization scale from P.
       float sumScale = IsE4m3Bmm ? (1.f / 448.f) : 1.f;
       // The final max and sum values.
-      float2 stats{maxVal * softmaxScale, sumVal * sumScale};
+      float2 stats{finalMaxE, sumVal * sumScale};
       // Store the final max and sum values to global memory.
       reinterpret_cast<float2*>(softmaxStatsPtr)[softmaxStatsRowIdx] = stats;
     }
@@ -322,7 +390,7 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
     // The final normalized scale.
     // If the output data type is e4m3, make sure that sumVal is divided by the quantization scale
     // (448.f), so 1.0f / (sumVal / 448.f) = 448.f / sumVal.
-    float normalizedScale{IsE4m3Bmm ? (448.f / sumVal) : (1.0f / sumVal)};
+    float normalizedScale{sumVal == 0.f ? 0.f : (IsE4m3Bmm ? (448.f / sumVal) : (1.0f / sumVal))};
     float2 normalizedScale2{normalizedScale, normalizedScale};
 
     // Apply the normalized scale to the reduced O values.
@@ -440,7 +508,8 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, KernelParams const& params,
-                      int32_t multiProcessorCount, bool enable_pdl, cudaStream_t stream) {
+                      int32_t multiProcessorCount, bool enable_pdl, cudaStream_t stream,
+                      double hostScaleSoftmax) {
   // Skip the kernel if not using the separate reduction kernel.
   if (!isGmemReductionWithSeparateKernel(
           static_cast<MultiCtasKvMode>(kernelMeta.mMultiCtasKvMode))) {
@@ -510,7 +579,7 @@ void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, KernelParams 
   config.numAttrs = 1;
 
   // Select the kernel function pointer.
-  void (*kernel)(KernelParams const, bool, bool, bool, int32_t, int32_t, int32_t, int32_t) =
+  void (*kernel)(KernelParams const, bool, bool, bool, int32_t, int32_t, int32_t, int32_t, double) =
       nullptr;
   if (dsv4OutputEpilogue) {
     FLASHINFER_CHECK(kernelMeta.mGroupsHeadsQ && !kernelMeta.mGroupsTokensHeadsQ &&
@@ -544,8 +613,8 @@ void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, KernelParams 
   }
   cudaLaunchKernelEx(&config, kernel, params, kernelMeta.mSparseAttn != 0,
                      kernelMeta.mGroupsTokensHeadsQ, supportsVarSparseMlaTopKLens,
-                     numCtasForReduction, numCtasForAllHeads, kernelMeta.mHeadDimV,
-                     numHeadDimCtasV);
+                     numCtasForReduction, numCtasForAllHeads, kernelMeta.mHeadDimV, numHeadDimCtasV,
+                     hostScaleSoftmax);
   cudaError_t err = cudaGetLastError();
   FLASHINFER_CHECK(err == cudaSuccess, "Failed to launch kernel: ", cudaGetErrorString(err));
 }

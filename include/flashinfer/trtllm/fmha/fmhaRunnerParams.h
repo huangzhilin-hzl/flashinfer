@@ -248,6 +248,9 @@ struct TllmGenFmhaRunnerParams {
   // The device scaling factor for softmax (multiplied by log2 to use faster exp2)
   float const* scaleSoftmaxLog2Ptr;
   float scaleSoftmaxLog2;
+  // Exact host-side natural-log softmax scale (used by separate reduction when
+  // scaleSoftmaxLog2Ptr == nullptr to avoid FP32 log2e round-trip drift).
+  double scaleSoftmax{0.0};
   // The device scale for KV scaling factor.
   float const* kvSfScalePtr;
   // The device scale for O scaling factor.
