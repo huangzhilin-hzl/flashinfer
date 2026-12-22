@@ -1699,3 +1699,28 @@ def test_shortlist_and_winner_share_measurement_identity(
             ):
                 assert tuner.choose_one(_OP, [runner], _CONFIG, inputs)[1] == winner
         assert calls == []
+
+
+def test_profile_measurement_scope_isolates_nested_runners():
+    """Runner-scoped is_in_profile_measurement must isolate nested runners."""
+    from flashinfer.autotuner.autotuner import (
+        _profile_measurement_scope,
+        is_in_profile_measurement,
+    )
+
+    outer = DummyRunner((0,))
+    inner = DummyRunnerB((0,))
+    assert not is_in_profile_measurement()
+    assert not is_in_profile_measurement(outer)
+    with _profile_measurement_scope(outer):
+        assert is_in_profile_measurement()
+        assert is_in_profile_measurement(outer)
+        assert not is_in_profile_measurement(inner)
+        with _profile_measurement_scope(inner):
+            assert is_in_profile_measurement()
+            assert is_in_profile_measurement(inner)
+            assert not is_in_profile_measurement(outer)
+        assert is_in_profile_measurement(outer)
+        assert not is_in_profile_measurement(inner)
+    assert not is_in_profile_measurement()
+    assert not is_in_profile_measurement(outer)

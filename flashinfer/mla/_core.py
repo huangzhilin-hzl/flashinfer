@@ -4590,6 +4590,12 @@ class _MlaStageOneWinnerRunner(TunableRunner):
         self.cool_down_once(inputs)
         return [winner]
 
+    def _resolve_target(self, tactic: Any) -> Tuple[TunableRunner, Any]:
+        for runner in self._runners:
+            if isinstance(tactic, tuple) and type(runner).__name__ == tactic[0]:
+                return runner, tactic[1]
+        return self._runners[0], -1
+
     def validate_tactic_for_profile(self, inputs, tactic, profile) -> bool:
         """A reused bucket stays valid while the first stage keeps its winner.
         The default tactic ``-1`` (raced by ``autotune_v2`` contexts) beat or
@@ -4603,13 +4609,17 @@ class _MlaStageOneWinnerRunner(TunableRunner):
         )
 
     def forward(self, inputs, tactic: Any = -1, do_preparation: bool = False, **kwargs):
-        for runner in self._runners:
-            if isinstance(tactic, tuple) and type(runner).__name__ == tactic[0]:
-                return runner(
-                    inputs, tactic=tactic[1], do_preparation=do_preparation, **kwargs
+        target, target_tactic = self._resolve_target(tactic)
+        if _autotuner_module.is_in_profile_measurement(self):
+            with _autotuner_module._profile_measurement_scope(target):
+                return target(
+                    inputs,
+                    tactic=target_tactic,
+                    do_preparation=do_preparation,
+                    **kwargs,
                 )
-        return self._runners[0](
-            inputs, tactic=-1, do_preparation=do_preparation, **kwargs
+        return target(
+            inputs, tactic=target_tactic, do_preparation=do_preparation, **kwargs
         )
 
     def __hash__(self):
