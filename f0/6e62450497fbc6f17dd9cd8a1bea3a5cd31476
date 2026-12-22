@@ -1,0 +1,18 @@
+flashinfer/autotuner/autotuner.py
+  h_65d95dfcbf63bf 2432-2448,3741-3748,3752,3755-3780,3809-3816,4526-4533
+flashinfer/mla/_core.py
+  h_65d95dfcbf63bf 19,4594-4599,4602-4639,4648-4650
+tests/autotuner/test_autotune_cache_v2.py
+  h_65d95dfcbf63bf 1702-1871
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "f06e62450497fbc6f17dd9cd8a1bea3a5cd31476",
+  "prompts": {},
+  "humans": {
+    "h_65d95dfcbf63bf": {
+      "author": "墨楼 <huangzhilin.hzl@antgroup.com>"
+    }
+  }
+}
