@@ -1211,6 +1211,287 @@ def _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
     return counter_buffer
 
 
+def _coalesce_tensor_axes(
+    tensor: torch.Tensor,
+) -> Tuple[int, int, List[Tuple[int, int]], List[int]]:
+    """Return ``(base_addr, block_bytes, axes_desc, subtree_spans)`` for a non-empty tensor."""
+    elem = tensor.element_size()
+    base = tensor.data_ptr()
+    axes: List[Tuple[int, int]] = []
+    for sz, st in zip(tensor.shape, tensor.stride(), strict=True):
+        if sz <= 1 or st == 0:
+            continue
+        st_bytes = st * elem
+        if st_bytes < 0:
+            base += (sz - 1) * st_bytes
+            st_bytes = -st_bytes
+        axes.append((st_bytes, sz))
+    axes.sort(key=lambda x: x[0])
+    block = elem
+    rem: List[Tuple[int, int]] = []
+    for st_bytes, sz in axes:
+        if not rem and st_bytes == block:
+            block *= sz
+        elif rem and st_bytes == rem[-1][0] * rem[-1][1]:
+            rem[-1] = (rem[-1][0], rem[-1][1] * sz)
+        else:
+            rem.append((st_bytes, sz))
+    rem.reverse()
+    n = len(rem)
+    sub_span = [block] * (n + 1)
+    for i in range(n - 1, -1, -1):
+        st_bytes, sz = rem[i]
+        sub_span[i] = (sz - 1) * st_bytes + sub_span[i + 1]
+    return base, block, rem, sub_span
+
+
+def _range_overlaps_coalesced(
+    s_lo: int,
+    s_hi: int,
+    base: int,
+    rem: List[Tuple[int, int]],
+    sub_span: List[int],
+) -> bool:
+    if s_hi <= base or base + sub_span[0] <= s_lo:
+        return False
+    n = len(rem)
+    if n == 0:
+        return True
+    visits = 0
+
+    def _visit(depth: int, cur: int) -> bool:
+        nonlocal visits
+        visits += 1
+        if visits > 65536:
+            return True
+        if cur >= s_hi or cur + sub_span[depth] <= s_lo:
+            return False
+        if depth == n:
+            return True
+        st, sz = rem[depth]
+        child_span = sub_span[depth + 1]
+        lo = max(0, (s_lo - cur - child_span) // st + 1)
+        hi = min(sz - 1, (s_hi - 1 - cur) // st)
+        return any(_visit(depth + 1, cur + idx * st) for idx in range(lo, hi + 1))
+
+    return _visit(0, base)
+
+
+def _contiguous_range_overlaps_tensor(
+    s_lo: int, s_hi: int, other: torch.Tensor
+) -> bool:
+    """Return True if contiguous byte range ``[s_lo, s_hi)`` overlaps any byte of ``other``."""
+    if s_lo >= s_hi or other.numel() == 0:
+        return False
+    base, _, rem, sub_span = _coalesce_tensor_axes(other)
+    return _range_overlaps_coalesced(s_lo, s_hi, base, rem, sub_span)
+
+
+def _has_overlapping_strides(tensor: torch.Tensor) -> bool:
+    """Return True if a tensor view may alias multiple logical elements to one slot."""
+    if tensor.numel() <= 1:
+        return False
+    active: List[Tuple[int, int]] = []
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
+        if size <= 1:
+            continue
+        if stride <= 0:
+            return True
+        active.append((stride, size))
+    while True:
+        if len(active) <= 1:
+            return False
+        active.sort()
+        for i in range(len(active) - 1):
+            if active[i][0] == active[i + 1][0]:
+                return True
+        merged = False
+        for i in range(len(active)):
+            si, ni = active[i]
+            target = si * ni
+            for j in range(i + 1, len(active)):
+                if active[j][0] == target:
+                    active[i] = (si, ni * active[j][1])
+                    active.pop(j)
+                    merged = True
+                    break
+            if merged:
+                break
+        if merged:
+            continue
+        rest_span = sum((n - 1) * s for s, n in active[:-1])
+        if active[-1][0] > rest_span:
+            active.pop()
+            continue
+        if len(active) >= 3:
+            s0, n0 = active[0]
+            rest_gcd = math.gcd(*(s for s, _ in active[1:]))
+            if (n0 - 1) * s0 < rest_gcd:
+                active.pop(0)
+                continue
+        break
+    if len(active) == 2:
+        (s0, n0), (s1, n1) = active
+        g = math.gcd(s0, s1)
+        return (s1 // g) < n0 and (s0 // g) < n1
+    return True
+
+
+def _tensors_share_overlapping_memory(
+    a: Optional[torch.Tensor], b: Optional[torch.Tensor]
+) -> bool:
+    """Return True if two tensors share any overlapping virtual byte addresses."""
+    if (
+        a is None
+        or b is None
+        or not hasattr(a, "data_ptr")
+        or not hasattr(b, "data_ptr")
+        or a.device != b.device
+        or a.numel() == 0
+        or b.numel() == 0
+    ):
+        return False
+    a_base, a_block, a_rem, a_spans = _coalesce_tensor_axes(a)
+    b_base, b_block, b_rem, b_spans = _coalesce_tensor_axes(b)
+    a_lo, a_hi = a_base, a_base + a_spans[0]
+    b_lo, b_hi = b_base, b_base + b_spans[0]
+    if a_hi <= b_lo or b_hi <= a_lo:
+        return False
+    if a_rem or b_rem:
+        g = math.gcd(*(st for st, _ in a_rem), *(st for st, _ in b_rem))
+        r = (a_base - b_base) % g
+        if r >= b_block and g - r >= a_block:
+            return False
+    if math.prod(sz for _, sz in a_rem) > math.prod(sz for _, sz in b_rem):
+        (
+            a_base,
+            a_block,
+            a_rem,
+            a_spans,
+            a_lo,
+            a_hi,
+            b_base,
+            b_block,
+            b_rem,
+            b_spans,
+            b_lo,
+            b_hi,
+        ) = (
+            b_base,
+            b_block,
+            b_rem,
+            b_spans,
+            b_lo,
+            b_hi,
+            a_base,
+            a_block,
+            a_rem,
+            a_spans,
+            a_lo,
+            a_hi,
+        )
+    if not a_rem:
+        return _range_overlaps_coalesced(a_lo, a_hi, b_base, b_rem, b_spans)
+    n_a = len(a_rem)
+    visited = 0
+
+    def _walk_a(depth: int, cur: int) -> bool:
+        nonlocal visited
+        if cur >= b_hi or cur + a_spans[depth] <= b_lo:
+            return False
+        if depth == n_a:
+            visited += 1
+            if visited > 65536:
+                return True
+            return _range_overlaps_coalesced(cur, cur + a_block, b_base, b_rem, b_spans)
+        st, sz = a_rem[depth]
+        child_span = a_spans[depth + 1]
+        lo = max(0, (b_lo - cur - child_span) // st + 1)
+        hi = min(sz - 1, (b_hi - 1 - cur) // st)
+        return any(_walk_a(depth + 1, cur + idx * st) for idx in range(lo, hi + 1))
+
+    return _walk_a(0, a_base)
+
+
+def _sink_overlaps_tensor(sinks: torch.Tensor, other: Optional[torch.Tensor]) -> bool:
+    """Return True if 1D attention ``sinks`` shares any overlapping byte with ``other``."""
+    return _tensors_share_overlapping_memory(sinks, other)
+
+
+def _check_trtllm_gen_sink_aliasing(
+    sinks: Optional[torch.Tensor],
+    *,
+    out: Optional[torch.Tensor] = None,
+    out_scale_factor: Optional[torch.Tensor] = None,
+    lse: Optional[torch.Tensor] = None,
+    workspace_buffer: Optional[torch.Tensor] = None,
+    multi_ctas_kv_counter_buffer: Optional[torch.Tensor] = None,
+    remapped_sparse_indices_buffer: Optional[torch.Tensor] = None,
+) -> None:
+    """Reject aliasing between attention sinks and writable output/LSE/scratch buffers."""
+    if sinks is None:
+        return
+    if (
+        isinstance(workspace_buffer, torch.Tensor)
+        and not workspace_buffer.is_contiguous()
+    ):
+        raise ValueError("workspace_buffer must be contiguous for trtllm-gen backend.")
+    for name, target in (
+        ("lse", lse),
+        ("out", out),
+        ("out_scale_factor", out_scale_factor),
+        ("workspace_buffer", workspace_buffer),
+        ("multi_ctas_kv_counter_buffer", multi_ctas_kv_counter_buffer),
+        ("remapped_sparse_indices_buffer", remapped_sparse_indices_buffer),
+    ):
+        if _sink_overlaps_tensor(sinks, target):
+            raise ValueError(
+                f"sinks and {name} must not share overlapping memory for trtllm-gen backend."
+            )
+
+
+def _check_trtllm_gen_output_lse_aliasing(
+    out: Optional[torch.Tensor],
+    lse: Optional[torch.Tensor],
+    workspace_buffer: Optional[torch.Tensor] = None,
+) -> None:
+    """Reject overlapping/broadcast LSE strides and output/LSE/workspace aliasing."""
+    if (
+        isinstance(workspace_buffer, torch.Tensor)
+        and not workspace_buffer.is_contiguous()
+    ):
+        raise ValueError("workspace_buffer must be contiguous for trtllm-gen backend.")
+    if lse is not None and _has_overlapping_strides(lse):
+        raise ValueError(
+            "lse must not have overlapping, negative, or broadcast strides for "
+            f"trtllm-gen backend, got shape={tuple(lse.shape)} and strides={tuple(lse.stride())}."
+        )
+    if (
+        out is not None
+        and lse is not None
+        and _tensors_share_overlapping_memory(out, lse)
+    ):
+        raise ValueError(
+            "out and lse must not share overlapping memory for trtllm-gen backend."
+        )
+    if (
+        workspace_buffer is not None
+        and out is not None
+        and _tensors_share_overlapping_memory(workspace_buffer, out)
+    ):
+        raise ValueError(
+            "workspace_buffer and out must not share overlapping memory for trtllm-gen backend."
+        )
+    if (
+        workspace_buffer is not None
+        and lse is not None
+        and _tensors_share_overlapping_memory(workspace_buffer, lse)
+    ):
+        raise ValueError(
+            "workspace_buffer and lse must not share overlapping memory for trtllm-gen backend."
+        )
+
+
 def _check_trtllm_gen_fmha_io(
     device: torch.device,
     compact: Sequence[Tuple[str, Optional[torch.Tensor]]],
