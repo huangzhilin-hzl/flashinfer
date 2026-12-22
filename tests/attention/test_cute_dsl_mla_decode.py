@@ -2954,6 +2954,7 @@ def test_mla_decode_variable_q_auto_uses_cute_dsl_for_head_gap():
 
 
 def test_functional_profile_preserves_caller_lse_and_resizes_scratch():
+    from flashinfer.autotuner.autotuner import _profile_measurement_scope
     from flashinfer.mla._batch_mla._backends.cute_dsl_monolithic_backend import (
         _BatchMLAPagedAttentionCuteDslMonolithicBackend,
     )
@@ -2986,15 +2987,31 @@ def test_functional_profile_preserves_caller_lse_and_resizes_scratch():
         sinks=None,
         cute_dsl_impl="monolithic",
     )
+    # Non-profiling calls (including nested calls inside another runner's
+    # profile scope) must validate caller_lse rather than silently substituting
+    # scratch storage.
+    q_b1 = query[:1]
+    out_b1 = torch.empty(1, 2, 128, 512, dtype=torch.bfloat16, device="cuda")
+    inputs_b1 = [q_b1, tables[:1], lengths[:1], out_b1]
+    with pytest.raises(ValueError, match="lse must have shape"):
+        runner.forward(inputs_b1, tactic=-1)
+    with (
+        _profile_measurement_scope(object()),
+        pytest.raises(ValueError, match="lse must have shape"),
+    ):
+        runner.forward(inputs_b1, tactic=-1)
+
     # A bucket-sized profiling call must use private LSE scratch; the actual
-    # invocation must resize it and bind the caller's full-size LSE buffer.
+    # invocation must release it and bind the caller's full-size LSE buffer.
     for batch_size, profiling in [(1, True), (2, False)]:
         q = query[:batch_size]
         out = torch.empty(batch_size, 2, 128, 512, dtype=torch.bfloat16, device="cuda")
         inputs = [q, tables[:batch_size], lengths[:batch_size], out]
-        result = (
-            runner.forward(inputs, tactic=-1) if profiling else runner.forward(inputs)
-        )
+        if profiling:
+            with _profile_measurement_scope(runner):
+                result = runner.forward(inputs, tactic=-1)
+        else:
+            result = runner.forward(inputs)
         expected, expected_lse = torch_reference_mla(
             q[..., :512],
             q[..., 512:],
@@ -3017,4 +3034,5 @@ def test_functional_profile_preserves_caller_lse_and_resizes_scratch():
         if profiling:
             assert torch.isnan(caller_lse).all()
         else:
+            assert runner._profile_lse is None
             assert result[1].data_ptr() == caller_lse.data_ptr()
